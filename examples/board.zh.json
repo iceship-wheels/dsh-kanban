@@ -9,7 +9,7 @@
     {
       "id": "example-ship",
       "title": "发布侧边栏入口",
-      "notes": "## 收尾\n- [x] 打包宿主路由\n- [x] 注册 **项目看板** 面板\n- [ ] 重启后确认侧边栏入口",
+      "notes": "## 收尾\n- [x] 打包宿主路由\n- [x] 注册 **项目看板** 面板\n- [ ] 重启后确认侧边栏入口\n\n<!-- pr:\n- iceship-wheels/dsh-kanban#42\n- iceship-wheels/dsh-kanban#38\n-->",
       "status": "active",
       "group": "work",
       "createdAt": "2026-11-02T09:00:00.000Z",

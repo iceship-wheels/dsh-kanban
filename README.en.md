@@ -15,6 +15,8 @@ This README is the deploy guide. The plugin has no runtime dependencies and no b
 - DeepSeek Harness desktop (the plugin installs into the `desktop` profile)
 - Node.js 20.11+ only for running the tests (`import.meta.dirname`); DSH provides React
   at runtime
+- Optional: the [GitHub CLI](https://cli.github.com/) (`gh`) for the weekly code
+  heatmap; everything else works without it
 
 ## Install
 
@@ -99,11 +101,114 @@ While the Host half runs, the board tidies itself once per local day:
 
 ## Weekly page
 
-`weekly-page/` is a companion client plugin for the weekly progress snapshots. It reads
-the `weekly/YYYY-Www.md` files of this workspace, shows the newest week, and moves
-between weeks with the **‹ / ›** buttons in its header. It is installed separately from
-the board bundle (linked into the `desktop` profile as
-`@dsh-local/view-959dc1ec-…`) and never writes a file.
+The plugin also adds a **Weekly** panel next to **Kanban** in the sidebar. It reads the
+`weekly/YYYY-Www.md` snapshots of this workspace, shows the newest week (one summary
+line, the finished projects and a small activity chart), and moves between weeks with
+the **‹ / ›** buttons in its header. The **Open location** button reveals the selected
+week's snapshot in the OS file manager (the host does it through
+`/dsh-kanban/api/reveal`; the plugin never reads or rewrites the file). The same host
+half serves the page at `/dsh-kanban/api/weekly`, and it never writes a file.
+
+### Code heatmap
+
+The page also has a **community contribution calendar**, scoped to the **public open
+source communities** you work in rather than your whole GitHub profile. It follows the
+page's own design language (flat, hairline separators, one accent colour) instead of
+GitHub's green grid:
+
+- **A month calendar**: 7 columns (Mon–Sun) × the weeks the month touches. Tiles show
+  only the date and the colour shows how active the day was; hover to read the exact
+  count. The selected week gets a soft background, and adjacent-month days are dimmed.
+- **No grand total in the rail**: it is a three-column table (label left, numbers
+  right-aligned) for **commits / PRs / reviews**. **This month** is the summary at the
+  largest size, **public communities** list the same three numbers per repository, and
+  **this week** is emphasised in the accent colour — the column headers appear once and
+  the numbers line up in columns.
+- The range is **the month of the selected week plus one week on each side** (for
+  2026-11 that is 10-19 → 12-13), so the calendar's edge days still have data.
+- A repository counts as a community when you opened a PR, opened an issue or reviewed
+  code there in the window **and** it is public, not a fork and not your own. You can
+  also pin the list. Commits only count for repositories that already qualified, so
+  pushes to mirrors or private clones never leak into the numbers.
+
+The host half (`lib/github.js`) gets the data from the local `gh` CLI (GraphQL search
+for PRs/issues/reviews and per-repository default-branch commit history) — the plugin
+never reads or stores a token.
+
+To use it:
+
+- Install the GitHub CLI and run `gh auth login`. If `gh` is missing or signed out, the
+  card shows a retryable hint and the rest of the page keeps working.
+- Results are cached **per month** for 5 minutes. The route `/dsh-kanban/api/github` is
+  read-only.
+
+By default it tracks **`sgl-project/sglang` and `sgl-project/sgl-kernel-npu`** and adds
+any other public community you engaged with that month. Optional config on the plugin
+row (in the profile's `cordis.patch.yml`):
+
+```yaml
+- id: dsh-kanban
+  name: dsh-plugin-kanban
+  config:
+    github: false                                              # turn the heatmap off
+    githubPath: C:\Program Files\GitHub CLI\gh.exe             # when gh is not on PATH
+    githubCacheSeconds: 300                                    # cache lifetime
+    # An explicit list is authoritative (no auto-discovery).
+    githubRepos:
+      - sgl-project/sglang
+      - sgl-project/sgl-kernel-npu
+      - vllm-project/vllm
+```
+
+## Linked pull requests
+
+A project tile can track the pull requests behind it. Add a marker comment to the
+project's notes — the editor's **Link PR** button inserts one at the caret:
+
+```markdown
+<!-- pr: sgl-project/sglang#51016 -->
+```
+
+Several PRs fit one comment as a YAML-style list, and github.com URLs work too
+(including `/files` or `/changes` suffixes):
+
+```markdown
+<!-- pr:
+- https://github.com/sgl-project/sglang/pull/51016
+- https://github.com/sgl-project/sgl-kernel-npu/pull/1054/changes
+-->
+```
+
+The comment itself stays invisible in the rendered notes (like any markdown
+comment); instead a compact strip is pinned to the top of the tile, above the
+title, one row per PR, showing:
+
+- **status** — open / draft / merged / closed, with GitHub's colours;
+- the **ref and title** — clicking the ref opens the PR;
+- the **head branch** — clicking it opens the branch on GitHub (fork-aware);
+- **+ / − line counts** with a proportional diff bar;
+- **CI status** — hover the badge for the failed check names, click it for the
+  PR's checks page;
+- **days open** (until merge/close for finished PRs);
+- **unresolved review threads** and the review verdict (approved / changes
+  requested).
+
+Status comes from the local `gh` CLI (same requirement as the heatmap: install
+`gh` and run `gh auth login`; the plugin never reads or stores a token). The
+board refreshes linked PRs **every 2 hours** while it is open, and whenever a
+tile's **refresh button** is clicked (which bypasses the host's short cache). Up
+to 8 PRs per project and 60 per board are tracked. The route
+`/dsh-kanban/api/prs` is read-only; optional config on the plugin row:
+
+```yaml
+- id: dsh-kanban
+  name: dsh-plugin-kanban
+  config:
+    prCacheSeconds: 60        # per-PR cache lifetime; the refresh button bypasses it
+```
+
+`github: false` (or `DSH_KANBAN_GITHUB=off`) turns the strip's data off too; the
+markers stay in the notes and the strip shows a hint instead.
 
 ## Upgrade
 

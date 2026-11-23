@@ -9,7 +9,7 @@
     {
       "id": "example-ship",
       "title": "Ship the sidebar entry",
-      "notes": "## Wrap up\n- [x] Bundle the host route\n- [x] Register the **Kanban** panel\n- [ ] Confirm the entry after a restart",
+      "notes": "## Wrap up\n- [x] Bundle the host route\n- [x] Register the **Kanban** panel\n- [ ] Confirm the entry after a restart\n\n<!-- pr:\n- iceship-wheels/dsh-kanban#42\n- iceship-wheels/dsh-kanban#38\n-->",
       "status": "active",
       "group": "work",
       "createdAt": "2026-11-02T09:00:00.000Z",

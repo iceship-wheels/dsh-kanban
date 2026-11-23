@@ -182,7 +182,7 @@ check('completed tasks are struck through', () => {
 })
 check('nested list items keep their indent and task order', () => {
   const html = internals.renderMarkdown('- parent\n  - [ ] child one\n  - [x] child two\n- second')
-  assert.match(html, /^<ul><li>parent<ul>/)
+  assert.match(html, /^<ul><li>parent<ul class="dsh-kanban-tasks">/)
   assert.match(html, /<input type="checkbox" data-task-index="0"> child one/)
   assert.match(html, /<input type="checkbox" data-task-index="1" checked> <span class="dsh-kanban-task-done">child two<\/span>/)
   assert.match(html, /<\/ul><\/li><li>second<\/li><\/ul>$/)
@@ -204,7 +204,7 @@ check('a bare [] is accepted as an open task', () => {
 })
 check('task indexes count bare [] items too', () => {
   const html = internals.renderMarkdown('1. [] first\n2. [x] second')
-  assert.match(html, /<ol><li class="dsh-kanban-task"><input type="checkbox" data-task-index="0"> first<\/li>/)
+  assert.match(html, /<ol class="dsh-kanban-tasks"><li class="dsh-kanban-task"><input type="checkbox" data-task-index="0"> first<\/li>/)
   assert.match(html, /<input type="checkbox" data-task-index="1" checked>/)
 })
 check('a list item that starts with a link is not a task', () => {
@@ -375,6 +375,66 @@ check('groups carry no designed column counts', () => {
 })
 
 // ---------------------------------------------------------------------------
+// 3.5 PR marker comments: parsing, hiding, task-index alignment
+// ---------------------------------------------------------------------------
+console.log('\npr markers')
+const { parsePrRefs, stripComments, scanComments } = internals
+
+check('a single inline marker links one PR', () => {
+  assert.equal(parsePrRefs('notes\n<!-- pr: sgl-project/sglang#51016 -->').join('|'), 'sgl-project/sglang#51016')
+})
+check('a YAML-style list marker links several PRs in order', () => {
+  const notes = ['<!-- pr:', '- sgl-project/sglang#51016', '- sgl-project/sgl-kernel-npu#1054', '-->'].join('\n')
+  assert.equal(parsePrRefs(notes).join('|'), 'sgl-project/sglang#51016|sgl-project/sgl-kernel-npu#1054')
+})
+check('github.com PR URLs are accepted, including /files and /changes suffixes', () => {
+  const notes =
+    '<!-- pr:\n- https://github.com/sgl-project/sglang/pull/51016\n- https://github.com/sgl-project/sgl-kernel-npu/pull/1054/changes\n-->'
+  assert.equal(parsePrRefs(notes).join('|'), 'sgl-project/sglang#51016|sgl-project/sgl-kernel-npu#1054')
+})
+check('prs: spelling, comma separation and duplicates normalize', () => {
+  const notes = '<!-- PRS: a/b#1, a/b#01 https://github.com/a/b/pull/2 -->'
+  assert.equal(parsePrRefs(notes).join('|'), 'a/b#1|a/b#2')
+})
+check('only pr comments link; other comments and code fences do not', () => {
+  assert.equal(parsePrRefs('<!-- todo: a/b#1 -->').length, 0)
+  assert.equal(parsePrRefs('plain a/b#1 text').length, 0)
+  assert.equal(parsePrRefs('```\n<!-- pr: a/b#1 -->\n```').length, 0)
+  assert.equal(parsePrRefs('<!-- pr: a/b#1 -->\n<!-- note: x -->').join('|'), 'a/b#1')
+})
+check('one project links at most eight PRs', () => {
+  const refs = Array.from({ length: 12 }, (_, index) => `- a/b#${index + 1}`).join('\n')
+  assert.equal(parsePrRefs(`<!-- pr:\n${refs}\n-->`).length, internals.MAX_PRS_PER_PROJECT)
+})
+check('comments are hidden from rendered markdown but kept in the source', () => {
+  const notes = 'before\n<!-- pr: a/b#1 -->\nafter'
+  const html = internals.renderMarkdown(notes)
+  assert.doesNotMatch(html, /pr:|<!--/)
+  assert.match(html, /before/)
+  assert.match(html, /after/)
+  assert.equal(stripComments(notes), 'before\n\nafter')
+  // An unterminated comment stays visible rather than eating the rest.
+  assert.match(internals.renderMarkdown('text\n<!-- pr: a/b#1'), /&lt;!--/)
+})
+check('comment spans skip fenced code and span multiple lines', () => {
+  const spans = scanComments('```\n<!-- x -->\n```\n<!-- a\nb -->')
+  assert.equal(spans.length, 1)
+  assert.equal(spans[0].content, ' a\nb ')
+})
+check('task indexes stay aligned when comments contain task-looking lines', () => {
+  const notes = '<!-- pr:\n- [ ] not a real task\n- a/b#1\n-->\n- [ ] real one\n- [x] real two'
+  const html = internals.renderMarkdown(notes)
+  assert.match(html, /data-task-index="0"/)
+  assert.match(html, /data-task-index="1"/)
+  assert.doesNotMatch(html, /data-task-index="2"/)
+  // Toggling index 0 flips the first real task, not the comment line.
+  const toggled = internals.toggleTask(notes, 0)
+  assert.match(toggled, /- \[x\] real one/)
+  assert.match(toggled, /- \[ \] not a real task/)
+  assert.equal(internals.toggleTask(notes, 1).includes('- [ ] real two'), true)
+})
+
+// ---------------------------------------------------------------------------
 // 4. Editor shortcuts
 // ---------------------------------------------------------------------------
 console.log('\neditor shortcuts')
@@ -398,6 +458,25 @@ check('Enter ends a list on an empty item and leaves plain lines alone', () => {
   assert.equal(newlineContinuation('> ', 2, 2).value, '')
   assert.equal(newlineContinuation('hello', 5, 5), null)
   assert.equal(newlineContinuation('', 0, 0), null)
+})
+check('Enter in an ordered list renumbers the items below it', () => {
+  const mid = newlineContinuation('1. 1111\n2. 2222', 7, 7)
+  assert.equal(mid.value, '1. 1111\n2. \n3. 2222')
+  assert.equal(mid.start, 11)
+  assert.equal(mid.end, 11)
+  const run = newlineContinuation('1. a\n2. b\n3. c', 4, 4)
+  assert.equal(run.value, '1. a\n2. \n3. b\n4. c')
+  // the delimiter style is kept and deeper-nested items are not renumbered
+  const nested = newlineContinuation('1. a\n  1. x\n2) b', 4, 4)
+  assert.equal(nested.value, '1. a\n2. \n  1. x\n3) b')
+  // ordered task lists keep their checkboxes
+  assert.equal(newlineContinuation('1. [ ] a\n2. [x] b', 8, 8).value, '1. [ ] a\n2. [ ] \n3. [x] b')
+  // a blank line ends the run, so a separate list below keeps its numbers
+  assert.equal(newlineContinuation('1. a\n2. b\n\n1. other', 4, 4).value, '1. a\n2. \n3. b\n\n1. other')
+})
+check('Enter on an empty ordered item closes its number gap', () => {
+  assert.equal(newlineContinuation('1. a\n2. \n3. c', 8, 8).value, '1. a\n\n2. c')
+  assert.equal(newlineContinuation('1. a\n2. ', 8, 8).value, '1. a\n')
 })
 check('Tab indents the selected lines and Shift+Tab unindents them', () => {
   const indent = indentLines('a\nb', 0, 3, false)
@@ -626,6 +705,13 @@ check('groups popover edits titles and explains the automatic columns', () => {
   assert.match(popoverHtml, /addGroup/)
   assert.doesNotMatch(popoverHtml, /<select/)
 })
+check('task lists are the default inline shape, with the checkbox on the text line', () => {
+  const html = internals.renderMarkdown('- 量化开发\n- 验证')
+  assert.doesNotMatch(html, /dsh-kanban-tasks/)
+  const tasks = internals.renderMarkdown('- [ ] 量化开发\n- [] 验证\n- [x] 已完成')
+  assert.match(tasks, /<ul class="dsh-kanban-tasks">/)
+  assert.match(source, /\.dsh-kanban-md \.dsh-kanban-tasks > li\.dsh-kanban-task \{ display: flex; align-items: flex-start; gap: 8px; \}/)
+})
 const fakeCtx = {
   locale: { subscribe: () => () => {} },
 }
@@ -719,6 +805,155 @@ check('dropArchivedProjects removes only projects missing from the saved board',
 })
 
 // ---------------------------------------------------------------------------
+// 6.5 Pull-request strip (client half)
+// ---------------------------------------------------------------------------
+console.log('\npr strip')
+/** The real en dictionary with the locale service's {name} interpolation. */
+const prT = (key, params) => {
+  let text = internals.DICTIONARIES.en[key] ?? key
+  if (params) for (const [name, value] of Object.entries(params)) text = text.replaceAll('{' + name + '}', String(value))
+  return text
+}
+const prNow = Date.parse('2026-11-22T12:00:00Z')
+const prEntry = {
+  ref: 'sgl-project/sglang#51016',
+  ok: true,
+  repo: 'sgl-project/sglang',
+  number: 51016,
+  title: 'feat: W8A8C8 quantization for RP4',
+  url: 'https://github.com/sgl-project/sglang/pull/51016',
+  state: 'open',
+  branch: 'feat/w8a8c8',
+  branchUrl: 'https://github.com/IceShip423/sglang/tree/feat%2Fw8a8c8',
+  headRepo: 'IceShip423/sglang',
+  baseBranch: 'main',
+  additions: 1234,
+  deletions: 56,
+  createdAt: '2026-11-19T12:00:00Z',
+  mergedAt: null,
+  closedAt: null,
+  reviewDecision: 'CHANGES_REQUESTED',
+  ci: { state: 'failure', total: 12, failed: [{ name: 'lint', url: null }, { name: 'unit-test', url: null }] },
+  unresolved: 3,
+  threadCount: 8,
+  threadsTruncated: false,
+}
+const prStripHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.ProjectPrStrip, {
+    refs: [prEntry.ref],
+    entries: { [prEntry.ref.toLowerCase()]: prEntry },
+    state: 'ready',
+    error: null,
+    fetchedAt: '2026-11-22T11:58:00Z',
+    busy: false,
+    now: prNow,
+    onRefresh: () => {},
+    t: prT,
+  }),
+)
+check('the strip shows status, ref link, title, branch, diff, CI, age, threads and review', () => {
+  assert.match(prStripHtml, /dsh-kanban-prs/)
+  assert.match(prStripHtml, /dsh-kanban-pr-state is-open/)
+  assert.match(prStripHtml, /href="https:\/\/github\.com\/sgl-project\/sglang\/pull\/51016"/)
+  assert.match(prStripHtml, /sglang#51016/)
+  assert.match(prStripHtml, /feat: W8A8C8 quantization for RP4/)
+  assert.match(prStripHtml, /href="https:\/\/github\.com\/IceShip423\/sglang\/tree\/feat%2Fw8a8c8"/)
+  assert.match(prStripHtml, /\+1\.2k/)
+  assert.match(prStripHtml, /−56/)
+  assert.match(prStripHtml, /dsh-kanban-pr-ci is-failure/)
+  // The failed CI names are the hover tooltip.
+  assert.match(prStripHtml, /title="CI failed:\nlint\nunit-test/)
+  assert.match(prStripHtml, /3d/)
+  assert.match(prStripHtml, /dsh-kanban-pr-comments is-hot/)
+  assert.match(prStripHtml, /dsh-kanban-pr-review is-changes/)
+  assert.match(prStripHtml, /dsh-kanban-prs-refresh/)
+  assert.match(prStripHtml, /2m ago/)
+})
+check('diff squares split proportionally and keep both sides visible', () => {
+  assert.equal(internals.prDiffSquares(1234, 56).join(','), 'add,add,add,add,del')
+  assert.equal(internals.prDiffSquares(0, 10).join(','), 'del,del,del,del,del')
+  assert.equal(internals.prDiffSquares(10, 0).join(','), 'add,add,add,add,add')
+  assert.equal(internals.prDiffSquares(1, 100).join(','), 'add,del,del,del,del')
+  assert.equal(internals.prDiffSquares(0, 0).join(','), 'none,none,none,none,none')
+  assert.equal(internals.prFormatCount(999), '999')
+  assert.equal(internals.prFormatCount(1234), '1.2k')
+  assert.equal(internals.prFormatCount(2000), '2k')
+})
+check('open age counts to now; merged age counts to the merge', () => {
+  assert.equal(internals.prAgeOf(prEntry, prNow).days, 3)
+  const merged = { ...prEntry, state: 'merged', mergedAt: '2026-11-21T12:00:00Z' }
+  assert.equal(internals.prAgeOf(merged, prNow).days, 2)
+  assert.equal(internals.prAgeOf({ ...prEntry, createdAt: null }, prNow), null)
+})
+check('merged, draft and closed states render their own pills', () => {
+  for (const state of ['merged', 'draft', 'closed']) {
+    const html = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(internals.ProjectPrStrip, {
+        refs: [prEntry.ref],
+        entries: { [prEntry.ref.toLowerCase()]: { ...prEntry, state } },
+        state: 'ready',
+        error: null,
+        fetchedAt: null,
+        busy: false,
+        now: prNow,
+        onRefresh: () => {},
+        t,
+      }),
+    )
+    assert.match(html, new RegExp(`dsh-kanban-pr-state is-${state}`))
+  }
+})
+check('loading shows skeletons; gh errors show a retryable hint; not-found shows a row', () => {
+  const loading = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectPrStrip, {
+      refs: ['a/b#1'], entries: {}, state: 'loading', error: null, fetchedAt: null, busy: false, now: prNow, onRefresh: () => {}, t,
+    }),
+  )
+  assert.match(loading, /is-skeleton/)
+  const missing = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectPrStrip, {
+      refs: ['a/b#1'], entries: {}, state: 'error', error: 'gh-missing', fetchedAt: null, busy: false, now: prNow, onRefresh: () => {}, t,
+    }),
+  )
+  assert.match(missing, /prGhMissing/)
+  assert.match(missing, /retry/)
+  const notFound = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectPrStrip, {
+      refs: ['a/b#1'],
+      entries: { 'a/b#1': { ref: 'a/b#1', ok: false, error: 'not-found' } },
+      state: 'ready', error: null, fetchedAt: null, busy: false, now: prNow, onRefresh: () => {}, t,
+    }),
+  )
+  assert.match(notFound, /is-missing/)
+  assert.match(notFound, /prNotFound/)
+})
+check('a comment-only note renders no empty-notes hint once PRs are linked', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectCard, {
+      project: { ...project, notes: '<!-- pr: a/b#1 -->' },
+      t,
+      onEdit: () => {},
+      onToggleTask: () => {},
+      onDelete: () => {},
+      onCycleStatus: () => {},
+      prs: { refs: ['a/b#1'], entries: {}, state: 'loading', error: null, fetchedAt: null, busy: false, now: prNow, onRefresh: () => {} },
+    }),
+  )
+  assert.doesNotMatch(html, /noNotes/)
+  assert.match(html, /dsh-kanban-prs/)
+  // The PR strip is pinned above the title, not below the card foot.
+  assert.ok(html.indexOf('dsh-kanban-prs') < html.indexOf('dsh-kanban-card-title'))
+  assert.ok(html.indexOf('dsh-kanban-prs') < html.indexOf('dsh-kanban-card-foot'))
+})
+check('the editor offers a Link PR button with the marker hint', () => {
+  assert.match(editorHtml, /dsh-kanban-link-pr/)
+  assert.match(editorHtml, /linkPrHint/)
+})
+check('linked PRs refresh every two hours (button refresh stays manual)', () => {
+  assert.equal(internals.PR_REFRESH_MS, 2 * 60 * 60 * 1000)
+})
+
+// ---------------------------------------------------------------------------
 // 7. apply() wiring into the client tree
 // ---------------------------------------------------------------------------
 console.log('\nclient wiring')
@@ -785,6 +1020,172 @@ check('panel glyph renders at a requested size', () => {
   const entry = registrations.find((item) => item.options.name === 'sidebar.panellist')
   const html = ReactDOMServer.renderToStaticMarkup(React.createElement(entry.component, { size: 18, active: true }))
   assert.match(html, /<svg[^>]*width="18"/)
+})
+
+// ---------------------------------------------------------------------------
+// 7.5 Weekly community heatmap (client half)
+// ---------------------------------------------------------------------------
+console.log('\nweekly community heatmap')
+const ghColumn = (start, counts) =>
+  counts.map((count, index) => {
+    const date = new Date(`${start}T00:00:00Z`)
+    date.setUTCDate(date.getUTCDate() + index)
+    return {
+      date: date.toISOString().slice(0, 10),
+      count,
+      level: count === 0 ? 0 : Math.min(4, count),
+      commits: 0,
+      pullRequests: 0,
+      issues: 0,
+      reviews: count,
+      outside: date.toISOString().slice(0, 10) < '2026-11-01' || date.toISOString().slice(0, 10) > '2026-11-30',
+    }
+  })
+const ghPayload = {
+  ok: true,
+  week: '2026-W47',
+  month: '2026-11',
+  monthStart: '2026-11-01',
+  monthEnd: '2026-11-30',
+  start: '2026-10-19',
+  end: '2026-12-13',
+  login: 'octocat',
+  totals: { contributions: 18, commits: 10, pullRequests: 3, issues: 1, reviews: 4 },
+  weekTotals: { contributions: 5, commits: 3, pullRequests: 1, issues: 0, reviews: 1 },
+  communities: [
+    { repo: 'sgl-project/sgl-kernel-npu', contributions: 11, commits: 6, pullRequests: 2, issues: 0, reviews: 3 },
+    { repo: 'sgl-project/sglang', contributions: 7, commits: 4, pullRequests: 1, issues: 1, reviews: 1 },
+  ],
+  days: ghColumn('2026-11-16', [1, 0, 2, 0, 1, 1, 0]),
+  weeks: [
+    { start: '2026-10-19', days: ghColumn('2026-10-19', [0, 0, 0, 0, 0, 0, 0]) },
+    { start: '2026-10-26', days: ghColumn('2026-10-26', [0, 0, 0, 0, 0, 0, 0]) },
+    { start: '2026-11-02', days: ghColumn('2026-11-02', [0, 1, 0, 2, 0, 0, 0]) },
+    { start: '2026-11-09', days: ghColumn('2026-11-09', [4, 0, 3, 0, 1, 0, 0]) },
+    { start: '2026-11-16', days: ghColumn('2026-11-16', [1, 0, 2, 0, 1, 1, 0]) },
+    { start: '2026-11-23', days: ghColumn('2026-11-23', [0, 0, 0, 0, 0, 0, 0]) },
+    { start: '2026-11-30', days: ghColumn('2026-11-30', [0, 0, 0, 0, 0, 0, 0]) },
+    { start: '2026-12-07', days: ghColumn('2026-12-07', [0, 0, 0, 0, 0, 0, 0]) },
+  ],
+  fetchedAt: '2026-11-20T08:00:00.000Z',
+}
+check('the community payload is normalized for the month heatmap', () => {
+  const result = internals.weeklyNormalizeGithub(ghPayload, '2026-W47')
+  assert.equal(result.state, 'ready')
+  assert.equal(result.data.month, '2026-11')
+  assert.equal(result.data.weeks.length, 8)
+  assert.equal(result.data.weeks[4].days[0].count, 1)
+  assert.equal(result.data.weeks[0].days[0].outside, true)
+  assert.equal(result.data.weeks[4].days[0].outside, false)
+  assert.equal(result.data.totals.contributions, 18)
+  // totals are re-summed from the four kinds, so a partial host payload still adds up
+  assert.equal(result.data.weekTotals.contributions, 5)
+  assert.equal(result.data.communities[0].repo, 'sgl-project/sgl-kernel-npu')
+  assert.equal(result.data.communities[0].contributions, 11)
+  assert.equal(result.data.communities[1].commits, 4)
+  assert.equal(result.data.login, 'octocat')
+})
+check('a failed GitHub payload keeps its error code', () => {
+  assert.equal(internals.weeklyNormalizeGithub({ ok: false, error: 'gh-missing' }, '2026-W47').error, 'gh-missing')
+  assert.equal(internals.weeklyNormalizeGithub({ ok: false, error: 'gh-unauthenticated' }, '2026-W47').error, 'gh-unauthenticated')
+  assert.equal(internals.weeklyNormalizeGithub(null, '2026-W47').error, 'load-failed')
+  assert.equal(internals.weeklyNormalizeGithub({ ok: true, weeks: [] }, '2026-W47').error, 'load-failed')
+})
+check('the calendar keeps the weeks that touch the month, in order', () => {
+  const data = internals.weeklyNormalizeGithub(ghPayload, '2026-W47').data
+  const rows = internals.weeklyCalendarRows(data)
+  assert.equal(rows.length, 6)
+  // Cross-realm arrays (the bundle runs in a VM), so compare serialized values.
+  assert.equal(
+    rows.map((row) => row.start).join(','),
+    '2026-10-26,2026-11-02,2026-11-09,2026-11-16,2026-11-23,2026-11-30',
+  )
+  // The first row starts in October: only its November day is "in month".
+  assert.equal(rows[0].days[0].date, '2026-10-26')
+  assert.equal(rows[0].days[0].inMonth, false)
+  assert.equal(rows[0].days[6].date, '2026-11-01')
+  assert.equal(rows[0].days[6].inMonth, true)
+  assert.equal(rows[0].isCurrent, false)
+  // The selected week (2026-W47) is row 3.
+  assert.equal(rows[3].isCurrent, true)
+  assert.equal(internals.weeklyCalendarRows(null).length, 0)
+})
+const ghReady = { state: 'ready', data: internals.weeklyNormalizeGithub(ghPayload, '2026-W47').data, error: null }
+const ghHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.WeeklyGithubCard, { github: ghReady, t, onRetry: () => {} }),
+)
+check('the calendar card renders day tiles, legend and communities', () => {
+  assert.match(ghHtml, /dsh-weekly-github/)
+  assert.match(ghHtml, /dsh-weekly-calendar-month/)
+  assert.doesNotMatch(ghHtml, /dsh-weekly-github-sub/)
+  assert.doesNotMatch(ghHtml, /githubSource/)
+  assert.match(ghHtml, /dsh-weekly-github-periods/)
+  assert.match(ghHtml, /dsh-weekly-period is-week/)
+  assert.match(ghHtml, /dsh-weekly-stats/)
+  assert.match(ghHtml, /dsh-weekly-stat-value/)
+  assert.match(ghHtml, /dsh-weekly-github-side/)
+  assert.match(ghHtml, /dsh-weekly-community-grid/)
+  assert.match(ghHtml, /dsh-weekly-community-stats/)
+  assert.match(ghHtml, /dsh-weekly-community-owner/)
+  assert.match(ghHtml, /githubCommits/)
+  assert.match(ghHtml, /githubPullRequests/)
+  assert.match(ghHtml, /githubReviews/)
+  assert.match(ghHtml, /is-level-4|is-level-3/)
+  assert.match(ghHtml, /dsh-weekly-calendar-row is-current/)
+  assert.match(ghHtml, /githubLess/)
+  assert.match(ghHtml, /githubMore/)
+  assert.match(ghHtml, /githubCommunities/)
+  assert.match(ghHtml, /sgl-kernel-npu/)
+  assert.match(ghHtml, /sgl-project\//)
+  assert.match(ghHtml, /githubThisMonth/)
+  assert.match(ghHtml, /githubThisWeek/)
+  assert.match(ghHtml, /is-outside/)
+  assert.match(ghHtml, /role="img"/)
+  assert.match(ghHtml, /title="/)
+  // Counts stay on hover only: no number is printed inside a day tile.
+  assert.doesNotMatch(ghHtml, /dsh-weekly-day-count/)
+  assert.doesNotMatch(ghHtml, /dsh-weekly-github-total/)
+  // 6 calendar rows × 7 day tiles, plus the 5 legend swatches
+  assert.equal((ghHtml.match(/dsh-weekly-(?:day|legend-swatch) is-level-/g) ?? []).length, 47)
+  // Three numbers for the month, three per community, three for the week.
+  assert.equal((ghHtml.match(/dsh-weekly-stat-value/g) ?? []).length, 12)
+})
+check('a month without community activity says so', () => {
+  const empty = internals.weeklyNormalizeGithub({ ...ghPayload, communities: [] }, '2026-W47').data
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyGithubCard, { github: { state: 'ready', data: empty, error: null }, t, onRetry: () => {} }),
+  )
+  assert.match(html, /githubNoCommunity/)
+})
+check('missing gh shows a setup hint with a retry button', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyGithubCard, { github: { state: 'error', data: null, error: 'gh-missing' }, t, onRetry: () => {} }),
+  )
+  assert.match(html, /githubMissing/)
+  assert.match(html, /retry/)
+})
+check('an unauthenticated gh names the login step', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyGithubCard, { github: { state: 'error', data: null, error: 'gh-unauthenticated' }, t, onRetry: () => {} }),
+  )
+  assert.match(html, /githubUnauthenticated/)
+  assert.doesNotMatch(html, /dsh-weekly-calendar/)
+})
+check('the loading state renders a quiet status instead of the grid', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyGithubCard, { github: { state: 'loading', data: null, error: null }, t, onRetry: () => {} }),
+  )
+  assert.match(html, /githubLoading/)
+  assert.doesNotMatch(html, /dsh-weekly-calendar/)
+})
+
+check('the weekly page offers a button to reveal the report location', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPage, { t }))
+  assert.match(html, /dsh-weekly-actions/)
+  assert.match(html, /openLocation/)
+  // The source path line is gone: the button replaces it.
+  assert.doesNotMatch(html, /weekly\/2026-W46\.md/)
+  assert.doesNotMatch(html, /dsh-weekly-meta/)
 })
 
 // ---------------------------------------------------------------------------
@@ -974,9 +1375,532 @@ await checkAsync('oversized bodies are consistently rejected with 413', async ()
 })
 
 // ---------------------------------------------------------------------------
+// 8.5 Public community stats: month window, gh parsing, caching, route
+// ---------------------------------------------------------------------------
+console.log('\ncommunity contributions')
+const githubModule = await import(pathToFileURL(path.join(root, 'lib/github.js')).href)
+
+/** Drive a route handler with a minimal fake request/response. */
+function callHandler(handler, url, method = 'GET') {
+  const res = {
+    headersSent: false,
+    statusCode: 0,
+    headers: {},
+    body: '',
+    writeHead(status, headers) {
+      this.statusCode = status
+      this.headers = headers ?? {}
+      this.headersSent = true
+    },
+    setHeader(name, value) {
+      this.headers[name.toLowerCase()] = value
+    },
+    end(body) {
+      this.body = body === undefined ? '' : String(body)
+    },
+    destroy() {
+      this.destroyed = true
+    },
+  }
+  return handler({ url, method }, res).then(() => ({ status: res.statusCode, headers: res.headers, body: JSON.parse(res.body) }))
+}
+
+const ghAuthoredRaw = {
+  data: {
+    viewer: { login: 'octocat', id: 'U_octocat' },
+    authored: {
+      nodes: [
+        { __typename: 'PullRequest', createdAt: '2026-11-17T04:00:00Z', repository: { nameWithOwner: 'sgl-project/sglang' } },
+        { __typename: 'Issue', createdAt: '2026-11-18T04:00:00Z', repository: { nameWithOwner: 'octocat/notes' } },
+      ],
+    },
+  },
+}
+const ghReviewedRaw = {
+  data: {
+    reviewed: {
+      nodes: [
+        {
+          repository: { nameWithOwner: 'sgl-project/sgl-kernel-npu' },
+          reviews: {
+            nodes: [
+              { submittedAt: '2026-11-18T04:00:00Z', author: { login: 'octocat' } },
+              { submittedAt: '2026-11-18T05:00:00Z', author: { login: 'someone-else' } },
+            ],
+          },
+        },
+      ],
+    },
+  },
+}
+const ghFlagsRaw = {
+  data: {
+    r0: { nameWithOwner: 'sgl-project/sglang', isPrivate: false, isFork: false, owner: { login: 'sgl-project' } },
+    r1: { nameWithOwner: 'octocat/notes', isPrivate: false, isFork: false, owner: { login: 'octocat' } },
+    r2: { nameWithOwner: 'sgl-project/sgl-kernel-npu', isPrivate: false, isFork: false, owner: { login: 'sgl-project' } },
+  },
+}
+const ghHistoryRaw = {
+  data: {
+    r0: { defaultBranchRef: { target: { history: { nodes: [{ oid: 'a1', committedDate: '2026-11-16T10:00:00Z' }] } } } },
+    r1: { defaultBranchRef: { target: { history: { nodes: [{ oid: 'b2', committedDate: '2026-11-16T11:00:00Z' }] } } } },
+  },
+}
+
+/** A fake gh that answers each GraphQL query the community fetch sends. */
+function fakeGh(counters = {}) {
+  const bump = (key) => {
+    counters[key] = (counters[key] ?? 0) + 1
+    counters.calls = (counters.calls ?? 0) + 1
+  }
+  return async (args) => {
+    if (args[1] !== 'graphql') throw new Error(`unexpected gh call: ${args.join(' ')}`)
+    const query = String(args[3] ?? '')
+    if (query.includes('authored: search')) {
+      bump('authored')
+      return { ok: true, stdout: JSON.stringify(ghAuthoredRaw) }
+    }
+    if (query.includes('reviewed: search')) {
+      bump('reviewed')
+      return { ok: true, stdout: JSON.stringify(ghReviewedRaw) }
+    }
+    if (query.includes('defaultBranchRef')) {
+      bump('history')
+      return { ok: true, stdout: JSON.stringify(ghHistoryRaw) }
+    }
+    bump('flags')
+    return { ok: true, stdout: JSON.stringify(ghFlagsRaw) }
+  }
+}
+
+check('ISO weeks resolve to Monday through Sunday', () => {
+  const dates = githubModule.isoWeekDates('2026-W47')
+  assert.equal(dates.start.toISOString().slice(0, 10), '2026-11-16')
+  assert.equal(dates.end.toISOString().slice(0, 10), '2026-11-22')
+  assert.equal(dates.start.getUTCDay(), 1)
+  assert.equal(githubModule.isoWeekKey(dates.start), '2026-W47')
+  assert.equal(githubModule.isoWeekDates('2026-W54'), null)
+  assert.equal(githubModule.isoWeekDates('nope'), null)
+  assert.equal(githubModule.isoWeekDates('2025-W53'), null)
+  assert.equal(githubModule.isoWeekDates('2026-W53').start.toISOString().slice(0, 10), '2026-12-28')
+})
+check('the month window runs one whole week past each end of the month', () => {
+  const november = githubModule.monthWindow('2026-W47')
+  assert.equal(november.month, '2026-11')
+  assert.equal(november.monthStart, '2026-11-01')
+  assert.equal(november.monthEnd, '2026-11-30')
+  assert.equal(november.start, '2026-10-19')
+  assert.equal(november.end, '2026-12-13')
+  // A week that starts in October but ends in November belongs to November.
+  assert.equal(githubModule.monthWindow('2026-W45').month, '2026-11')
+  // Its Monday decides the month only when the week is entirely in one.
+  assert.equal(githubModule.monthWindow('2026-W44').month, '2026-10')
+  assert.equal(githubModule.monthWindow('2026-W44').start, '2026-09-21')
+  assert.equal(githubModule.monthWindow('2026-W44').end, '2026-11-08')
+  assert.equal(githubModule.monthWindow('nope'), null)
+})
+check('heat levels follow the five-bucket scale', () => {
+  assert.equal(githubModule.heatLevel(0, 10), 0)
+  assert.equal(githubModule.heatLevel(2, 10), 1)
+  assert.equal(githubModule.heatLevel(4, 10), 2)
+  assert.equal(githubModule.heatLevel(7, 10), 3)
+  assert.equal(githubModule.heatLevel(10, 10), 4)
+  assert.equal(githubModule.heatLevel(3, 0), 1)
+  assert.equal(githubModule.heatLevel(-1, 5), 0)
+})
+check('configured communities win; otherwise the defaults travel with auto-discovery', () => {
+  const defaults = githubModule.communitySelection()
+  assert.deepEqual(defaults.allowlist, ['sgl-project/sglang', 'sgl-project/sgl-kernel-npu'])
+  assert.equal(defaults.auto, true)
+  const configured = githubModule.communitySelection({ githubRepos: ['vllm-project/vllm', 'bad name', 42, 'a/b'] })
+  assert.deepEqual(configured.allowlist, ['vllm-project/vllm', 'a/b'])
+  assert.equal(configured.auto, false)
+  // An explicit list is authoritative even when it only holds one entry.
+  assert.equal(githubModule.communitySelection({ githubRepos: ['sgl-project/sglang'] }).allowlist.length, 1)
+})
+check('only public, non-fork, third-party repositories join the community list', () => {
+  const flags = new Map([
+    ['sgl-project/sglang', { isPrivate: false, isFork: false, owner: 'sgl-project' }],
+    ['callgideon/sglang', { isPrivate: false, isFork: true, owner: 'callgideon' }],
+    ['moirai-internal/sglang', { isPrivate: true, isFork: false, owner: 'moirai-internal' }],
+    ['octocat/dsh-kanban', { isPrivate: false, isFork: false, owner: 'octocat' }],
+  ])
+  const auto = githubModule.selectCommunities({ login: 'octocat', allowlist: [], auto: true, flags })
+  assert.deepEqual(auto, ['sgl-project/sglang'])
+  const pinned = githubModule.selectCommunities({ login: 'octocat', allowlist: ['sgl-project/sgl-kernel-npu'], auto: false, flags })
+  assert.deepEqual(pinned, ['sgl-project/sgl-kernel-npu'])
+})
+await checkAsync('fetchActivity runs the searches in parallel and reads commits per community', async () => {
+  const counters = {}
+  const activity = await githubModule.fetchActivity({
+    from: '2026-10-19',
+    to: '2026-12-13',
+    allowlist: ['sgl-project/sglang', 'sgl-project/sgl-kernel-npu'],
+    auto: true,
+    run: fakeGh(counters),
+  })
+  assert.equal(activity.ok, true)
+  assert.equal(activity.login, 'octocat')
+  assert.equal(activity.events.prs.length, 1)
+  assert.equal(activity.events.issues.length, 1)
+  assert.equal(activity.events.reviews.length, 1, 'a review by someone else is not counted')
+  assert.equal(activity.events.reviews[0].repo, 'sgl-project/sgl-kernel-npu')
+  assert.equal(activity.events.commits.length, 2, 'commits come from the community repositories')
+  assert.equal(activity.flags.get('sgl-project/sglang').isFork, false)
+  assert.equal(counters.authored, 1)
+  assert.equal(counters.reviewed, 1)
+  assert.equal(counters.flags, 1, 'auto-discovery needed the flags of an unconfigured candidate')
+  assert.equal(counters.history, 1)
+})
+await checkAsync('a configured-only selection skips the flags call', async () => {
+  const counters = {}
+  const activity = await githubModule.fetchActivity({
+    from: '2026-10-19',
+    to: '2026-12-13',
+    allowlist: ['sgl-project/sglang', 'sgl-project/sgl-kernel-npu', 'octocat/notes'],
+    auto: true,
+    run: fakeGh(counters),
+  })
+  assert.equal(activity.ok, true)
+  assert.equal(counters.flags ?? 0, 0, 'every candidate is configured, so nothing needs discovery')
+})
+await checkAsync('gh failures are classified for the whole activity fetch', async () => {
+  const options = { from: '2026-10-19', to: '2026-12-13', allowlist: ['a/b'], auto: false }
+  const missing = await githubModule.fetchActivity({ ...options, run: async () => ({ ok: false, error: 'gh-missing', detail: '' }) })
+  assert.equal(missing.error, 'gh-missing')
+  const unauthenticated = await githubModule.fetchActivity({ ...options, run: async () => ({ ok: false, error: 'gh-unauthenticated', detail: 'not logged in' }) })
+  assert.equal(unauthenticated.error, 'gh-unauthenticated')
+  const garbage = await githubModule.fetchActivity({ ...options, run: async () => ({ ok: true, stdout: 'not json' }) })
+  assert.equal(garbage.error, 'gh-failed')
+  const graphql = await githubModule.fetchActivity({ ...options, run: async () => ({ ok: true, stdout: JSON.stringify({ errors: [{ message: 'Could not resolve to a User' }] }) }) })
+  assert.equal(graphql.error, 'gh-failed')
+  const empty = await githubModule.fetchActivity({ ...options, run: async () => ({ ok: true, stdout: JSON.stringify({ data: { viewer: null } }) }) })
+  assert.equal(empty.error, 'gh-failed')
+})
+check('the payload keeps the month totals, the padded weeks and the communities', () => {
+  const window = githubModule.monthWindow('2026-W47')
+  const data = {
+    login: 'octocat',
+    events: {
+      prs: [{ repo: 'sgl-project/sglang', date: '2026-11-17' }],
+      issues: [],
+      reviews: [{ repo: 'sgl-project/sgl-kernel-npu', date: '2026-11-18' }],
+      commits: [
+        { repo: 'sgl-project/sglang', date: '2026-11-16' },
+        { repo: 'octocat/dsh-kanban', date: '2026-11-16' },
+        { repo: 'sgl-project/sglang', date: '2026-10-20' },
+      ],
+    },
+    flags: new Map([
+      ['sgl-project/sglang', { isPrivate: false, isFork: false, owner: 'sgl-project' }],
+      ['sgl-project/sgl-kernel-npu', { isPrivate: false, isFork: false, owner: 'sgl-project' }],
+    ]),
+  }
+  const payload = githubModule.buildPayload(data, window, { allowlist: ['sgl-project/sglang'], auto: true })
+  assert.equal(payload.ok, true)
+  assert.equal(payload.month, '2026-11')
+  assert.equal(payload.weeks.length, 8)
+  assert.equal(payload.weeks[0].start, '2026-10-19')
+  // The first week is padding: its days stay visible but are marked outside.
+  assert.equal(payload.weeks[0].days[0].outside, true)
+  const november17 = payload.weeks.flatMap((column) => column.days).find((day) => day.date === '2026-11-17')
+  assert.equal(november17.count, 1)
+  // The month totals drop the October commit and the user's own repository.
+  assert.equal(payload.totals.contributions, 3)
+  assert.equal(payload.totals.commits, 1)
+  assert.equal(payload.totals.pullRequests, 1)
+  assert.equal(payload.totals.reviews, 1)
+  // The selected week only sees the week itself.
+  assert.equal(payload.weekTotals.contributions, 3)
+  assert.equal(payload.weekTotals.commits, 1)
+  // Configured communities stay visible; discovered ones need activity.
+  assert.deepEqual(
+    payload.communities.map((entry) => [entry.repo, entry.contributions]),
+    [
+      ['sgl-project/sglang', 2],
+      ['sgl-project/sgl-kernel-npu', 1],
+    ],
+  )
+  assert.equal(payload.days.length, 7)
+  assert.equal(payload.maximum, 1)
+})
+await checkAsync('the handler fetches a month once, dedupes and reuses it across weeks', async () => {
+  const counters = {}
+  const handler = githubModule.createGithubHandler({}, { githubCacheSeconds: 60 }, { run: fakeGh(counters) })
+  const first = callHandler(handler, '/dsh-kanban/api/github?week=2026-W47')
+  const second = callHandler(handler, '/dsh-kanban/api/github?week=2026-W47')
+  const [left, right] = await Promise.all([first, second])
+  assert.equal(left.body.ok, true)
+  assert.equal(right.body.ok, true)
+  assert.equal(left.body.month, '2026-11')
+  assert.equal(left.body.weeks.length, 8)
+  assert.equal(counters.authored, 1, 'two concurrent requests share one activity fetch')
+  // A different week in the same month reuses the cached activity.
+  const other = await callHandler(handler, '/dsh-kanban/api/github?week=2026-W48')
+  assert.equal(other.body.ok, true)
+  assert.equal(other.body.week, '2026-W48')
+  assert.equal(counters.authored, 1)
+})
+await checkAsync('another month fetches again', async () => {
+  const counters = {}
+  const handler = githubModule.createGithubHandler({}, { githubCacheSeconds: 60 }, { run: fakeGh(counters) })
+  await callHandler(handler, '/dsh-kanban/api/github?week=2026-W47')
+  await callHandler(handler, '/dsh-kanban/api/github?week=2026-W44')
+  assert.equal(counters.authored, 2)
+})
+await checkAsync('an unknown week falls back to the current week', async () => {
+  const handler = githubModule.createGithubHandler({}, {}, { run: fakeGh() })
+  const result = await callHandler(handler, '/dsh-kanban/api/github?week=2020-W99')
+  assert.equal(result.body.week, githubModule.currentWeekKey())
+  const method = await callHandler(handler, '/dsh-kanban/api/github', 'POST')
+  assert.equal(method.status, 405)
+  assert.equal(method.headers.allow, 'GET, HEAD')
+})
+await checkAsync('the github panel can be turned off', async () => {
+  process.env.DSH_KANBAN_GITHUB = 'off'
+  try {
+    let called = false
+    const handler = githubModule.createGithubHandler({}, {}, {
+      run: async () => {
+        called = true
+        return { ok: true, stdout: '{}' }
+      },
+    })
+    const result = await callHandler(handler, '/dsh-kanban/api/github')
+    assert.deepEqual(result.body, { ok: false, error: 'disabled' })
+    assert.equal(called, false)
+    assert.equal(githubModule.githubEnabled({ github: false }), false)
+  } finally {
+    delete process.env.DSH_KANBAN_GITHUB
+  }
+})
+await checkAsync('the GitHub route is wired and answers disabled without calling gh', async () => {
+  process.env.DSH_KANBAN_GITHUB = 'off'
+  try {
+    const response = await fetch(base + '/dsh-kanban/api/github?week=2026-W47')
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { ok: false, error: 'disabled' })
+  } finally {
+    delete process.env.DSH_KANBAN_GITHUB
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 8.6 Linked pull requests: ref parsing, gh GraphQL, caching, route
+// ---------------------------------------------------------------------------
+console.log('\nlinked pull requests')
+const prModule = await import(pathToFileURL(path.join(root, 'lib/pr.js')).href)
+
+/** One complete GraphQL PullRequest node, as the strip's query asks for it. */
+const prNodeFixture = (ref) => ({
+  number: Number(ref.slice(ref.indexOf('#') + 1)),
+  title: `PR ${ref}`,
+  url: `https://github.com/${ref.replace('#', '/pull/')}`,
+  state: 'OPEN',
+  isDraft: false,
+  createdAt: '2026-11-19T00:00:00Z',
+  mergedAt: null,
+  closedAt: null,
+  additions: 10,
+  deletions: 2,
+  headRefName: 'feat/x',
+  baseRefName: 'main',
+  headRepository: { nameWithOwner: 'fork/repo' },
+  reviewDecision: 'APPROVED',
+  reviewThreads: { totalCount: 2, pageInfo: { hasNextPage: false, endCursor: 'c1' }, nodes: [{ isResolved: false }, { isResolved: true }] },
+  commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS', contexts: { totalCount: 1, nodes: [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: null }] } } } }] },
+})
+
+/** A fake gh that answers the strip's aliased PR queries and thread pages. */
+function fakePrGh(counters = {}, overrides = {}) {
+  return async (args) => {
+    if (args[1] !== 'graphql') throw new Error(`unexpected gh call: ${args.join(' ')}`)
+    const query = String(args[3] ?? '')
+    counters.calls = (counters.calls ?? 0) + 1
+    if (query.includes('contexts(first: 100, after:')) {
+      counters.checkPages = (counters.checkPages ?? 0) + 1
+      return {
+        ok: true,
+        stdout: JSON.stringify({ data: { p0: { pullRequest: { commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE', contexts: { totalCount: 133, pageInfo: { hasNextPage: false, endCursor: 'k2' }, nodes: [{ __typename: 'CheckRun', name: 'late-failure', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: null }] } } } }] } } } } }),
+      }
+    }
+    if (query.includes('reviewThreads(first: 100, after:')) {
+      counters.threadPages = (counters.threadPages ?? 0) + 1
+      return {
+        ok: true,
+        stdout: JSON.stringify({ data: { p0: { pullRequest: { reviewThreads: { totalCount: 150, pageInfo: { hasNextPage: false, endCursor: 'c2' }, nodes: [{ isResolved: false }] } } } } }),
+      }
+    }
+    counters.queries = (counters.queries ?? 0) + 1
+    const data = {}
+    for (const match of query.matchAll(/p(\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\) \{ pullRequest\(number: (\d+)\)/g)) {
+      const ref = `${match[2]}/${match[3]}#${match[4]}`
+      data[`p${match[1]}`] = { pullRequest: overrides.nodeFor ? overrides.nodeFor(ref) : prNodeFixture(ref) }
+    }
+    return { ok: true, stdout: JSON.stringify({ data }) }
+  }
+}
+
+check('refs normalize from canonical spelling and github.com URLs', () => {
+  assert.equal(prModule.parseRef('sgl-project/sglang#51016'), 'sgl-project/sglang#51016')
+  assert.equal(prModule.parseRef('https://github.com/sgl-project/sgl-kernel-npu/pull/1054/changes'), 'sgl-project/sgl-kernel-npu#1054')
+  assert.equal(prModule.parseRef(' a/b#007 '), 'a/b#7')
+  assert.equal(prModule.parseRef('a/b'), null)
+  assert.equal(prModule.parseRef('https://github.com/a/b/issues/3'), null)
+  assert.deepEqual(prModule.parseRefsParam('a/b#1,a/b#1,c/d#2,bad'), ['a/b#1', 'c/d#2'])
+  assert.equal(prModule.parseRefsParam(Array.from({ length: 80 }, (_, index) => `a/b#${index + 1}`).join(',')).length, 60)
+})
+check('the query aliases each ref and asks for the strip fields', () => {
+  const query = prModule.prQuery(['a/b#1', 'c/d#2'])
+  assert.match(query, /p0: repository\(owner: "a", name: "b"\) \{ pullRequest\(number: 1\)/)
+  assert.match(query, /p1: repository\(owner: "c", name: "d"\) \{ pullRequest\(number: 2\)/)
+  assert.match(query, /statusCheckRollup/)
+  assert.match(query, /reviewThreads/)
+  assert.match(query, /additions deletions/)
+})
+check('check rollups summarize to badge states with the failed names', () => {
+  assert.deepEqual(prModule.summarizeChecks(null), { state: 'none', total: 0, failed: [] })
+  const success = prModule.summarizeChecks({ state: 'SUCCESS', contexts: { totalCount: 3, nodes: [] } })
+  assert.equal(success.state, 'success')
+  assert.equal(success.total, 3)
+  const failure = prModule.summarizeChecks({
+    state: 'FAILURE',
+    contexts: {
+      totalCount: 4,
+      nodes: [
+        { __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'u' },
+        { __typename: 'CheckRun', name: 'ok', status: 'COMPLETED', conclusion: 'SUCCESS' },
+        { __typename: 'StatusContext', context: 'ci/old', state: 'ERROR', targetUrl: 'v' },
+        { __typename: 'CheckRun', name: 'running', status: 'IN_PROGRESS', conclusion: null },
+      ],
+    },
+  })
+  assert.equal(failure.state, 'failure')
+  assert.deepEqual(failure.failed.map((check) => check.name), ['lint', 'ci/old'])
+  assert.equal(prModule.summarizeChecks({ state: 'PENDING', contexts: { totalCount: 1, nodes: [] } }).state, 'pending')
+})
+check('PR nodes map to the wire shape with states and branch links', () => {
+  const node = prNodeFixture('a/b#5')
+  const entry = prModule.readPrNode('a/b#5', node)
+  assert.equal(entry.ok, true)
+  assert.equal(entry.state, 'open')
+  assert.equal(entry.branchUrl, 'https://github.com/fork/repo/tree/feat%2Fx')
+  assert.equal(entry.unresolved, 1)
+  assert.equal(entry.ci.state, 'success')
+  assert.equal(prModule.readPrNode('a/b#5', { ...node, isDraft: true }).state, 'draft')
+  assert.equal(prModule.readPrNode('a/b#5', { ...node, state: 'MERGED', mergedAt: '2026-11-21T00:00:00Z' }).state, 'merged')
+  assert.equal(prModule.readPrNode('a/b#5', { ...node, state: 'CLOSED' }).state, 'closed')
+  assert.deepEqual(prModule.readPrNode('a/b#5', null), { ref: 'a/b#5', ok: false, error: 'not-found' })
+})
+await checkAsync('fetchPrs chunks refs and pages long thread lists', async () => {
+  const counters = {}
+  const refs = Array.from({ length: 10 }, (_, index) => `a/b#${index + 1}`)
+  const entries = await prModule.fetchPrs({ refs, run: fakePrGh(counters) })
+  assert.equal(counters.queries, 2, 'ten refs cost two chunked gh calls')
+  assert.equal(entries.size, 10)
+  assert.equal(entries.get('a/b#1').ok, true)
+  const counters2 = {}
+  const paged = await prModule.fetchPrs({
+    refs: ['a/b#9'],
+    run: fakePrGh(counters2, {
+      nodeFor: (ref) => ({
+        ...prNodeFixture(ref),
+        reviewThreads: { totalCount: 150, pageInfo: { hasNextPage: true, endCursor: 'c1' }, nodes: Array.from({ length: 100 }, () => ({ isResolved: false })) },
+      }),
+    }),
+  })
+  assert.equal(counters2.threadPages, 1)
+  assert.equal(paged.get('a/b#9').unresolved, 101)
+  assert.equal('threadCursor' in paged.get('a/b#9'), false, 'the pagination cursor stays internal')
+})
+await checkAsync('failed checks past the first context page are still named', async () => {
+  const counters = {}
+  const entries = await prModule.fetchPrs({
+    refs: ['a/b#7'],
+    run: fakePrGh(counters, {
+      nodeFor: (ref) => ({
+        ...prNodeFixture(ref),
+        commits: {
+          nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE', contexts: { totalCount: 133, pageInfo: { hasNextPage: true, endCursor: 'k1' }, nodes: Array.from({ length: 100 }, (_, index) => ({ __typename: 'CheckRun', name: `ok-${index}`, status: 'COMPLETED', conclusion: 'SUCCESS' })) } } } }],
+        },
+      }),
+    }),
+  })
+  assert.equal(counters.checkPages, 1)
+  const entry = entries.get('a/b#7')
+  assert.equal(entry.ci.state, 'failure')
+  assert.deepEqual(entry.ci.failed.map((check) => check.name), ['late-failure'])
+  assert.equal('ciContextsCursor' in entry, false, 'the pagination cursor stays internal')
+})
+await checkAsync('a missing repository only fails its own ref', async () => {
+  const run = async () => ({
+    ok: true,
+    stdout: JSON.stringify({
+      data: { p0: null, p1: { pullRequest: prNodeFixture('c/d#2') } },
+      errors: [{ type: 'NOT_FOUND', path: ['p0'], message: 'Could not resolve to a Repository' }],
+    }),
+  })
+  const entries = await prModule.fetchPrs({ refs: ['a/b#1', 'c/d#2'], run })
+  assert.equal(entries.get('a/b#1').error, 'not-found')
+  assert.equal(entries.get('c/d#2').ok, true)
+})
+await checkAsync('gh failures surface per ref', async () => {
+  const entries = await prModule.fetchPrs({ refs: ['a/b#1'], run: async () => ({ ok: false, error: 'gh-missing', detail: '' }) })
+  assert.equal(entries.get('a/b#1').error, 'gh-missing')
+})
+await checkAsync('the prs handler caches per ref, dedupes concurrent calls and honors force', async () => {
+  const counters = {}
+  const handler = prModule.createPrHandler({}, {}, { run: fakePrGh(counters) })
+  // `#` must be percent-encoded in a query string, exactly as the client sends it.
+  const one = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1')
+  const two = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1,c/d#2')
+  const [first, second] = await Promise.all([callHandler(handler, one), callHandler(handler, one)])
+  assert.equal(first.body.ok, true)
+  assert.equal(first.body.prs[0].ref, 'a/b#1')
+  assert.equal(second.body.prs[0].ok, true)
+  assert.equal(counters.queries, 1, 'concurrent requests share one fetch')
+  await callHandler(handler, one)
+  assert.equal(counters.queries, 1, 'a fresh cache entry is reused')
+  const forced = await callHandler(handler, one + '&force=1')
+  assert.equal(counters.queries, 2, 'force bypasses the cache')
+  assert.equal(forced.body.prs.length, 1)
+  const mixed = await callHandler(handler, two)
+  assert.equal(counters.queries, 3, 'only the missing ref is fetched')
+  assert.deepEqual(mixed.body.prs.map((entry) => entry.ref), ['a/b#1', 'c/d#2'])
+})
+await checkAsync('the prs route validates method, refs and the github switch', async () => {
+  const handler = prModule.createPrHandler({}, {}, { run: async () => { throw new Error('must not call gh') } })
+  const empty = await callHandler(handler, '/dsh-kanban/api/prs')
+  assert.deepEqual(empty.body.prs, [])
+  const invalid = await callHandler(handler, '/dsh-kanban/api/prs?refs=not-a-ref')
+  assert.deepEqual(invalid.body.prs, [])
+  const method = await callHandler(handler, '/dsh-kanban/api/prs?refs=a/b#1', 'POST')
+  assert.equal(method.status, 405)
+  assert.equal(method.headers.allow, 'GET, HEAD')
+  process.env.DSH_KANBAN_GITHUB = 'off'
+  try {
+    const off = await callHandler(handler, '/dsh-kanban/api/prs?refs=a/b#1')
+    assert.deepEqual(off.body, { ok: false, error: 'disabled' })
+  } finally {
+    delete process.env.DSH_KANBAN_GITHUB
+  }
+})
+await checkAsync('the prs route is wired into the board server', async () => {
+  const empty = await (await fetch(base + '/dsh-kanban/api/prs')).json()
+  assert.equal(empty.ok, true)
+  assert.deepEqual(empty.prs, [])
+  process.env.DSH_KANBAN_GITHUB = 'off'
+  try {
+    const off = await (await fetch(base + '/dsh-kanban/api/prs?refs=a/b#1')).json()
+    assert.deepEqual(off, { ok: false, error: 'disabled' })
+  } finally {
+    delete process.env.DSH_KANBAN_GITHUB
+  }
+})
+
+// ---------------------------------------------------------------------------
 // 9. Daily tidy-up into weekly records
 // ---------------------------------------------------------------------------
-console.log('\ndaily tidy-up')
 const {
   runDailySweep,
   isoWeekKey,
@@ -1161,6 +2085,118 @@ await checkAsync('opening the board catches up on a missed tidy-up day', async (
   assert.match(records, /<!-- dsh-kanban:project id=missed-done -->/)
   assert.notEqual(JSON.parse(readFileSync(stateFile, 'utf8')).lastSweepDate, '2000-01-01')
 })
+
+// ---------------------------------------------------------------------------
+// 8.5 Reveal the weekly report location
+// ---------------------------------------------------------------------------
+console.log('\nopen report location')
+const weeklyHost = await import(pathToFileURL(path.join(root, 'lib', 'weekly.js')).href)
+const weeklyWorkspace = path.join(root, '.tmp', 'weekly-workspace')
+rmSync(weeklyWorkspace, { recursive: true, force: true })
+mkdirSync(path.join(weeklyWorkspace, 'weekly'), { recursive: true })
+writeFileSync(path.join(weeklyWorkspace, 'weekly', '2026-W45.md'), '# placeholder\n', 'utf8')
+writeFileSync(path.join(weeklyWorkspace, 'weekly', '2026-W46.md'), '# placeholder\n', 'utf8')
+const revealCalls = []
+const fakeRevealRun = (command, args, callback) => {
+  revealCalls.push({ command, args })
+  callback(null)
+}
+
+check('reveal commands select the file per platform', () => {
+  assert.deepEqual(weeklyHost.revealCommand('C:\\repo\\weekly\\2026-W46.md', 'win32'), {
+    command: 'explorer.exe',
+    args: ['/select,C:\\repo\\weekly\\2026-W46.md'],
+  })
+  assert.deepEqual(weeklyHost.revealCommand('/repo/weekly/2026-W46.md', 'darwin'), {
+    command: 'open',
+    args: ['-R', '/repo/weekly/2026-W46.md'],
+  })
+  assert.deepEqual(weeklyHost.revealCommand('/repo/weekly/2026-W46.md', 'linux'), {
+    command: 'xdg-open',
+    args: ['/repo/weekly'],
+  })
+})
+check('the reveal command is spawned visible', () => {
+  // windowsHide would hand Explorer a hidden startup state, so the window
+  // would open without appearing.
+  assert.equal(weeklyHost.revealExecOptions().windowsHide, false)
+})
+check('revealing a file runs the command once', async () => {
+  const calls = []
+  const result = await weeklyHost.revealFile('/repo/weekly/2026-W46.md', {
+    platform: 'win32',
+    run: (command, args, callback) => {
+      calls.push({ command, args })
+      callback(null)
+    },
+  })
+  assert.deepEqual(result, { ok: true })
+  assert.deepEqual(calls, [{ command: 'explorer.exe', args: ['/select,/repo/weekly/2026-W46.md'] }])
+})
+check('explorer exit code 1 still counts as opened', async () => {
+  const result = await weeklyHost.revealFile('/repo/weekly/2026-W46.md', {
+    platform: 'win32',
+    run: (command, args, callback) => callback(Object.assign(new Error('exit 1'), { code: 1 })),
+  })
+  assert.deepEqual(result, { ok: true })
+})
+check('a missing reveal binary reports a spawn failure', async () => {
+  const result = await weeklyHost.revealFile('/repo/weekly/2026-W46.md', {
+    platform: 'linux',
+    run: (command, args, callback) => callback(Object.assign(new Error('spawn failed'), { code: 'ENOENT' })),
+  })
+  assert.deepEqual(result, { ok: false, error: 'spawn-failed' })
+})
+check('the weekly snapshot is located inside the configured workspace', async () => {
+  const located = await weeklyHost.locateWeeklySnapshot(hostCtx, { workspace: weeklyWorkspace }, '2026-W46')
+  assert.equal(located.ok, true)
+  assert.equal(located.file, path.join(weeklyWorkspace, 'weekly', '2026-W46.md'))
+  assert.deepEqual(await weeklyHost.locateWeeklySnapshot(hostCtx, { workspace: weeklyWorkspace }, '2026-W01'), {
+    ok: false,
+    error: 'not-found',
+  })
+})
+
+const revealServer = http.createServer(
+  host.createHandler(hostCtx, path.join(home, 'kanban', 'board.json'), { workspace: weeklyWorkspace }, {
+    reveal: { platform: 'win32', run: fakeRevealRun },
+  }),
+)
+await new Promise((resolve) => revealServer.listen(0, '127.0.0.1', resolve))
+const revealBase = 'http://127.0.0.1:' + revealServer.address().port
+await checkAsync('the reveal route opens the requested week', async () => {
+  const response = await fetch(revealBase + '/dsh-kanban/api/reveal', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ week: '2026-W46' }),
+  })
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { ok: true })
+  assert.equal(revealCalls.length, 1)
+  assert.deepEqual(revealCalls[0], {
+    command: 'explorer.exe',
+    args: ['/select,' + path.join(weeklyWorkspace, 'weekly', '2026-W46.md')],
+  })
+})
+await checkAsync('an unknown week cannot open anything', async () => {
+  const before = revealCalls.length
+  const response = await fetch(revealBase + '/dsh-kanban/api/reveal', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ week: '2020-W01' }),
+  })
+  assert.equal(response.status, 404)
+  assert.deepEqual(await response.json(), { ok: false, error: 'not-found' })
+  assert.equal(revealCalls.length, before)
+})
+await checkAsync('the reveal route answers POST only', async () => {
+  const response = await fetch(revealBase + '/dsh-kanban/api/reveal')
+  assert.equal(response.status, 405)
+  assert.equal((await response.json()).error, 'method-not-allowed')
+})
+const revealClosed = new Promise((resolve) => revealServer.close(resolve))
+revealServer.closeAllConnections()
+await revealClosed
 
 const closed = new Promise((resolve) => server.close(resolve))
 server.closeAllConnections()

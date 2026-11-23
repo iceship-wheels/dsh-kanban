@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-kanban",
-  "version": "0.2.0",
-  "description": "A project kanban board for the DSH sidebar: markdown tiles, dynamic heights, a masonry layout that adapts to the window, and a weekly progress panel.",
+  "version": "0.3.0",
+  "description": "A project kanban board for the DSH sidebar: markdown tiles, dynamic heights, a masonry layout that adapts to the window, and a weekly progress panel with a monthly public-community contribution heatmap.",
   "keywords": [
     "deepseek",
     "deepseek-harness",
@@ -9,7 +9,12 @@
     "dsh-plugin",
     "kanban",
     "project-board",
-    "markdown"
+    "markdown",
+    "weekly",
+    "github",
+    "heatmap",
+    "contributions",
+    "open-source"
   ],
   "repository": {
     "type": "git",

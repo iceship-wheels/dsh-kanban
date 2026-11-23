@@ -25,6 +25,32 @@ const cases = [
   { locale: 'zh', language: 'zh-CN', board: 'examples/board.zh.json', output: 'docs/board.zh.png' },
   { locale: 'en', language: 'en-US', board: 'examples/board.en.json', output: 'docs/board.en.png' },
 ]
+// DARK=1 adds a dark-palette render for theme verification (not a docs image).
+if (process.env.DARK === '1') {
+  cases.push({ locale: 'en', language: 'en-US', board: 'examples/board.en.json', output: '.tmp/board-dark.png', dark: true })
+}
+
+/** The dark tokens the board's CSS reads, for the harness's dark render. */
+const DARK_CSS = `
+  body { background: #0d1117; }
+  body[data-ds-dark-theme] {
+    --dsw-alias-label-primary: #e6edf3;
+    --dsw-alias-label-secondary: #9198a1;
+    --dsw-alias-label-tertiary: #6e7681;
+    --dsw-alias-border-l2: rgba(240, 246, 252, 0.1);
+    --dsw-alias-border-l3: rgba(240, 246, 252, 0.2);
+    --dsw-alias-border-l4: rgba(240, 246, 252, 0.35);
+    --dsw-alias-interactive-bg-hover: rgba(240, 246, 252, 0.08);
+    --dsw-alias-button-elevated-fill: #151b23;
+    --dsw-alias-bg-base: #0d1117;
+    --dsw-alias-state-business-primary: #4493f8;
+    --dsw-alias-state-warn-primary: #d29922;
+    --dsw-focus-ring-color: #4493f8;
+    --dsw-radius-sm: 6px;
+    --dsw-radius-md: 8px;
+    --dsw-radius-lg: 12px;
+  }
+`
 
 /** First existing browser executable, or an explicit CHROME_PATH. */
 function findChrome() {
@@ -48,7 +74,7 @@ function findChrome() {
 }
 
 /** One static page: plugin CSS + the real KanbanPage + the example board. */
-function buildPage({ locale, board }) {
+function buildPage({ locale, board, dark }) {
   return `<!doctype html>
 <html lang="${locale === 'zh' ? 'zh-CN' : 'en'}">
 <head>
@@ -61,6 +87,7 @@ function buildPage({ locale, board }) {
     font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", ui-sans-serif, system-ui, sans-serif;
   }
   .dsh-kanban-root { padding-bottom: 20px; }
+  ${dark ? DARK_CSS : ''}
 </style>
 <script src="../node_modules/react/umd/react.production.min.js"></script>
 <script src="../node_modules/react-dom/umd/react-dom.production.min.js"></script>
@@ -73,7 +100,7 @@ function buildPage({ locale, board }) {
 </script>
 <script src="../lib/client.js"></script>
 </head>
-<body>
+<body${dark ? ' data-ds-dark-theme' : ''}>
 <div id="root"></div>
 <script>
 (() => {
@@ -85,16 +112,19 @@ function buildPage({ locale, board }) {
     throw new Error("unexpected module request: " + id);
   });
   let dictionaries = null;
+  const dictionariesByNs = {};
   const registered = [];
   const ctx = {
     effect: (fn) => fn(),
     locale: {
       register: (ns, value) => {
+        dictionariesByNs[ns] = value;
         dictionaries = value;
         return () => {};
       },
       bind: (ns) => (key, params) => {
-        const dictionary = (dictionaries && dictionaries[LOCALE]) || (dictionaries && dictionaries.en) || {};
+        const own = dictionariesByNs[ns];
+        const dictionary = (own && own[LOCALE]) || (own && own.en) || (dictionaries && dictionaries[LOCALE]) || (dictionaries && dictionaries.en) || {};
         let text = Object.prototype.hasOwnProperty.call(dictionary, key) ? dictionary[key] : key;
         if (params) text = text.replace(/\\{(\\w+)\\}/g, (match, name) => (params[name] != null ? String(params[name]) : ""));
         return text;
@@ -112,10 +142,52 @@ function buildPage({ locale, board }) {
   const main = registered.find((entry) => entry.meta && entry.meta.name === "main");
   if (!main) throw new Error("main slot was not registered");
   const payload = JSON.stringify({ ok: true, board: BOARD, savedAt: "2026-11-16T10:10:00.000Z" });
+  // Deterministic PR fixtures for the docs render: the first linked PR is open
+  // with failing CI and unresolved threads, the second is merged and green.
+  const prFixture = (ref, index) => {
+    const at = (days) => new Date(Date.now() - days * 86400000).toISOString();
+    const number = Number(ref.slice(ref.indexOf("#") + 1));
+    const repo = ref.slice(0, ref.indexOf("#"));
+    const base = {
+      ref, ok: true, repo, number,
+      url: "https://github.com/" + repo + "/pull/" + number,
+      headRepo: repo, baseBranch: "main",
+      threadCount: 0, threadsTruncated: false,
+    };
+    if (index % 2 === 1) return Object.assign(base, {
+      title: "feat: serve the board file over a loopback route",
+      state: "merged", branch: "feat/host-route",
+      branchUrl: "https://github.com/" + repo + "/tree/feat%2Fhost-route",
+      additions: 1204, deletions: 318,
+      createdAt: at(9), mergedAt: at(2), closedAt: null,
+      reviewDecision: "APPROVED",
+      ci: { state: "success", total: 12, failed: [] }, unresolved: 0,
+    });
+    return Object.assign(base, {
+      title: "feat: register the sidebar panel entry",
+      state: "open", branch: "feat/sidebar-entry",
+      branchUrl: "https://github.com/" + repo + "/tree/feat%2Fsidebar-entry",
+      additions: 267, deletions: 42,
+      createdAt: at(5), mergedAt: null, closedAt: null,
+      reviewDecision: "CHANGES_REQUESTED",
+      ci: { state: "failure", total: 14, failed: [
+        { name: "smoke (windows-latest)", url: null },
+        { name: "smoke (ubuntu-latest)", url: null },
+      ] },
+      unresolved: 3,
+    });
+  };
   window.fetch = (input) => {
     const url = typeof input === "string" ? input : input && input.url ? input.url : "";
-    if (!url.includes("/dsh-kanban/api/board")) return Promise.reject(new Error("unexpected fetch: " + url));
-    return Promise.resolve(new Response(payload, { status: 200, headers: { "content-type": "application/json" } }));
+    if (url.includes("/dsh-kanban/api/board")) {
+      return Promise.resolve(new Response(payload, { status: 200, headers: { "content-type": "application/json" } }));
+    }
+    if (url.includes("/dsh-kanban/api/prs")) {
+      const refs = decodeURIComponent(new URL(url, "http://127.0.0.1").searchParams.get("refs") || "").split(",").filter(Boolean);
+      const body = JSON.stringify({ ok: true, prs: refs.map(prFixture), fetchedAt: new Date(Date.now() - 120000).toISOString() });
+      return Promise.resolve(new Response(body, { status: 200, headers: { "content-type": "application/json" } }));
+    }
+    return Promise.reject(new Error("unexpected fetch: " + url));
   };
   ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(main.component, {}));
 })();

@@ -438,7 +438,7 @@ check('task indexes stay aligned when comments contain task-looking lines', () =
 // 4. Editor shortcuts
 // ---------------------------------------------------------------------------
 console.log('\neditor shortcuts')
-const { newlineContinuation, indentLines, wrapInline, linkInline, backspaceListMarker } = internals
+const { newlineContinuation, indentLines, moveLines, wrapInline, linkInline, backspaceListMarker } = internals
 
 check('Enter continues bullets, numbers, task lists, quotes and nesting', () => {
   const bullet = newlineContinuation('- one', 5, 5)
@@ -520,6 +520,206 @@ check('Shift+Tab clears a list marker that is already at the left margin', () =>
   assert.equal(indentLines('1. ', 0, 0, true).value, '')
   assert.equal(indentLines('  * [ ] ', 0, 0, true).value, '* [ ] ')
   assert.equal(indentLines('* item', 0, 0, true), null)
+})
+check('Alt+Down moves a task under its sub-tasks, Alt+Up brings it back', () => {
+  const list = '- [ ] one\n  - [ ] one-a\n  - [ ] one-b\n- [ ] two'
+  const caret = list.indexOf('one')
+  const down = moveLines(list, caret, caret, 1)
+  assert.equal(down.value, '- [ ] two\n- [ ] one\n  - [ ] one-a\n  - [ ] one-b')
+  // the caret stays in the moved line, at the same column
+  assert.equal(down.value.slice(0, down.start).split('\n').length, 2)
+  assert.equal(down.value.slice(down.value.lastIndexOf('\n', down.start - 1) + 1, down.start), '- [ ] ')
+  const up = moveLines(down.value, down.start, down.start, -1)
+  assert.equal(up.value, list)
+  assert.equal(up.start, caret)
+})
+check('Alt+Up/Down reorders nested siblings inside their parent', () => {
+  const nested = '- [ ] p\n  - [ ] a\n  - [ ] b'
+  const b = nested.lastIndexOf('b')
+  const up = moveLines(nested, b, b, -1)
+  assert.equal(up.value, '- [ ] p\n  - [ ] b\n  - [ ] a')
+  assert.equal(up.value.slice(up.value.lastIndexOf('\n', up.start - 1) + 1, up.start), '  - [ ] ')
+  const down = moveLines(up.value, up.start, up.start, 1)
+  assert.equal(down.value, nested)
+  assert.equal(down.start, b)
+})
+check('Alt+Up/Down stops at the list boundaries instead of re-parenting', () => {
+  const nested = '- [ ] p\n  - [ ] a\n  - [ ] b'
+  const a = nested.indexOf('  - [ ] a') + 8
+  const b = nested.lastIndexOf('b')
+  // the first child has no previous sibling, the last one has no next sibling
+  assert.equal(moveLines(nested, a, a, -1), null)
+  assert.equal(moveLines(nested, b, b, 1), null)
+  // an item never jumps out of its parent into a shallower list
+  const parentFirst = '- [ ] p\n  - [ ] a\n- [ ] q'
+  const child = parentFirst.indexOf('  - [ ] a') + 8
+  assert.equal(moveLines(parentFirst, child, child, 1), null)
+})
+check('Alt+Up/Down keeps blank separators and previous sub-trees intact', () => {
+  const loose = '- [ ] a\n\n- [ ] b'
+  assert.equal(moveLines(loose, loose.lastIndexOf('b'), loose.lastIndexOf('b'), -1).value, '- [ ] b\n\n- [ ] a')
+  const withChild = '- [ ] a\n  - [ ] a1\n- [ ] b'
+  const edit = moveLines(withChild, withChild.lastIndexOf('b'), withChild.lastIndexOf('b'), -1)
+  assert.equal(edit.value, '- [ ] b\n- [ ] a\n  - [ ] a1')
+})
+check('Alt+Down moves a multi-line selection as one block', () => {
+  const list = '- [ ] a\n- [ ] b\n- [ ] c'
+  const end = list.indexOf('- [ ] b')
+  const edit = moveLines(list, 0, end, 1)
+  assert.equal(edit.value, '- [ ] b\n- [ ] a\n- [ ] c')
+  assert.equal(edit.value.slice(edit.start, edit.end), '- [ ] a\n')
+})
+check('Alt+Up/Down never moves a task into a PR comment or a code block', () => {
+  const notes = '- [ ] a\n<!-- pr:\n- https://github.com/o/r/pull/1\n-->\n- [ ] b'
+  // moving b up past "-->" would fold b into the comment and hide it
+  assert.equal(moveLines(notes, notes.lastIndexOf('b'), notes.lastIndexOf('b'), -1), null)
+  // moving a down past "<!-- pr:" would break the comment open
+  assert.equal(moveLines(notes, 0, 0, 1), null)
+  const fenced = '- [ ] a\n```\ncode\n```\n- [ ] b'
+  assert.equal(moveLines(fenced, fenced.lastIndexOf('b'), fenced.lastIndexOf('b'), -1), null)
+})
+
+// ---------------------------------------------------------------------------
+// 4.5 Inline task rows: the source side of the card's editor
+// ---------------------------------------------------------------------------
+console.log('\ninline task rows')
+const { taskRows, setTaskText, insertTaskAfter, appendTask, indentTask, moveTask, moveTaskTo, canDropTask, removeTask } = internals
+const ROWS = [
+  '- [ ] alpha',
+  '  - [ ] alpha child',
+  '- [x] beta',
+  '- plain bullet',
+  '  - [ ] gamma child',
+  '<!-- pr: a/b#1 -->',
+  '- [ ] delta',
+].join('\n')
+check('task rows are numbered in render order, skipping lists inside markers and fences', () => {
+  const rows = taskRows(ROWS)
+  // Rows come from the VM realm, so compare their serialized shape.
+  assert.equal(
+    JSON.stringify(rows.map((row) => [row.line, row.indent, row.marker, row.checked, row.text])),
+    JSON.stringify([
+      [0, '', '-', false, 'alpha'],
+      [1, '  ', '-', false, 'alpha child'],
+      [2, '', '-', true, 'beta'],
+      [4, '  ', '-', false, 'gamma child'],
+      [6, '', '-', false, 'delta'],
+    ]),
+  )
+  const quoted = taskRows('> - [ ] quoted\n- [ ] real')
+  assert.equal(quoted.map((row) => row.text).join('|'), 'real')
+  const fenced = taskRows('```\n- [ ] code\n```\n- [ ] real')
+  assert.equal(fenced.map((row) => row.text).join('|'), 'real')
+  const hidden = taskRows('<!--\n- [ ] hidden\n-->\n- [ ] real')
+  assert.equal(hidden.map((row) => row.text).join('|'), 'real')
+})
+check('task row indexes agree with the renderer and toggleTask', () => {
+  const source = '- parent\n  - [ ] child one\n  - [x] child two\n- [ ] top two'
+  assert.equal(taskRows(source).map((row) => row.text).join('|'), 'child one|child two|top two')
+  const rendered = [...internals.renderMarkdown(source).matchAll(/data-task-index="(\d+)"/g)].map((match) => match[1])
+  assert.equal(rendered.join(','), '0,1,2')
+  for (let index = 0; index < taskRows(source).length; index += 1) {
+    const toggled = internals.toggleTask(source, index)
+    assert.match(toggled, new RegExp(`- \\[[ x]\\] ${taskRows(source)[index].text}`))
+  }
+})
+check('editing a row keeps its marker, indentation and checkbox', () => {
+  assert.equal(setTaskText(ROWS, 0, 'alpha edited').value.split('\n')[0], '- [ ] alpha edited')
+  assert.equal(setTaskText(ROWS, 1, 'child edited').value.split('\n')[1], '  - [ ] child edited')
+  assert.equal(setTaskText(ROWS, 2, 'beta edited').value.split('\n')[2], '- [x] beta edited')
+  assert.equal(setTaskText(ROWS, 0, '  padded  ').value.split('\n')[0], '- [ ] padded')
+  // Bare `[]` rows keep their spelling and gain a space only when text follows.
+  const bare = '- [] open'
+  assert.equal(setTaskText(bare, 0, 'typed').value, '- [] typed')
+  assert.equal(setTaskText(bare, 0, '').value, '- []')
+  assert.equal(setTaskText(ROWS, 9, 'nope').value, ROWS)
+})
+check('Enter inserts a sibling after the row and its sub-tasks', () => {
+  const inserted = insertTaskAfter(ROWS, 0, '')
+  assert.equal(inserted.value.split('\n').slice(0, 3).join('|'), '- [ ] alpha|  - [ ] alpha child|- [ ]')
+  assert.equal(inserted.index, 2)
+  // A checked row still gets an open row after it, at its own level.
+  const afterBeta = insertTaskAfter(ROWS, 2, 'new')
+  assert.equal(afterBeta.value.split('\n')[3], '- [ ] new')
+  assert.equal(afterBeta.index, 3)
+  // Ordered lists continue their numbering.
+  assert.equal(insertTaskAfter('1. [ ] one\n2. [ ] two', 0, '').value.split('\n')[1], '2. [ ]')
+})
+check('the add row continues a trailing list and starts a new one elsewhere', () => {
+  assert.equal(appendTask('- [ ] only').value, '- [ ] only\n- [ ]')
+  assert.equal(appendTask('- [ ] only').index, 1)
+  assert.equal(appendTask('').value, '- [ ]')
+  assert.equal(appendTask('').index, 0)
+  assert.equal(appendTask('# Title\n\nsome prose').value, '# Title\n\nsome prose\n\n- [ ]')
+  assert.equal(appendTask('<!-- pr: a/b#1 -->\nmore').value.endsWith('\n\n- [ ]'), true)
+  assert.equal(appendTask('- [ ] a\n\n\n').value, '- [ ] a\n- [ ]')
+})
+check('Tab nests a row under its previous sibling and Shift+Tab lifts it back', () => {
+  const indented = indentTask(ROWS, 2)
+  assert.equal(indented.value.split('\n')[2], '  - [x] beta')
+  assert.equal(indented.index, 2)
+  const outdented = indentTask(indented.value, 2, true)
+  assert.equal(outdented.value, ROWS)
+  // The first row of a list has no sibling to nest under.
+  assert.equal(indentTask(ROWS, 0).value, ROWS)
+  assert.equal(indentTask(ROWS, 0, true).value, ROWS)
+  // A row's sub-tasks move with it.
+  const parent = '- [ ] a\n  - [ ] a1\n- [ ] b'
+  assert.equal(indentTask(parent, 2).value, '- [ ] a\n  - [ ] a1\n  - [ ] b')
+  assert.equal(indentTask(indentTask(parent, 2).value, 2, true).value, parent)
+})
+check('Alt+Up/Down moves the row with its sub-tasks and reports the new index', () => {
+  const movedUp = moveTask(ROWS, 2, -1)
+  assert.equal(movedUp.value.split('\n').slice(0, 3).join('|'), '- [x] beta|- [ ] alpha|  - [ ] alpha child')
+  assert.equal(movedUp.index, 0)
+  const movedDown = moveTask(ROWS, 2, 1)
+  assert.equal(movedDown.value.split('\n')[4], '- [x] beta')
+  assert.equal(movedDown.index, 3)
+  // The first row cannot move up, and a marker comment blocks the swap.
+  assert.equal(moveTask(ROWS, 0, -1).value, ROWS)
+  assert.equal(moveTask(ROWS, 4, -1).value, ROWS)
+})
+check('dropping a row before or after a target adopts its indentation', () => {
+  const afterAlpha = moveTaskTo(ROWS, 3, 0, 'after')
+  assert.equal(afterAlpha.value.split('\n').slice(0, 4).join('|'), '- [ ] alpha|  - [ ] alpha child|- [ ] gamma child|- [x] beta')
+  assert.equal(afterAlpha.index, 2)
+  const beforeGamma = moveTaskTo(ROWS, 2, 3, 'before')
+  assert.equal(beforeGamma.value.split('\n')[3], '  - [x] beta')
+  // Dropping a row inside its own sub-tasks changes nothing.
+  assert.equal(moveTaskTo(ROWS, 0, 1, 'after').value, ROWS)
+  assert.equal(moveTaskTo(ROWS, 3, 3, 'after').value, ROWS)
+})
+check('dropping a row on the middle of another nests it as a child', () => {
+  const nested = moveTaskTo(ROWS, 3, 0, 'inside')
+  assert.equal(nested.value, '- [ ] alpha\n  - [ ] alpha child\n  - [ ] gamma child\n- [x] beta\n- plain bullet\n<!-- pr: a/b#1 -->\n- [ ] delta')
+  assert.equal(nested.index, 2)
+  // The child lands at the end of the target's sub-tasks, one level deeper.
+  const intoBeta = moveTaskTo(ROWS, 4, 2, 'inside')
+  assert.equal(intoBeta.value.split('\n')[3], '  - [ ] delta')
+  assert.equal(intoBeta.index, 3)
+  // Nesting under a shallower row still ends up inside it.
+  const lifted = moveTaskTo('- [ ] a\n  - [ ] a1\n- [ ] b', 2, 0, 'inside')
+  assert.equal(lifted.value, '- [ ] a\n  - [ ] a1\n  - [ ] b')
+  // Dropping into a nested row nests one level deeper than that row.
+  const deeper = moveTaskTo('- [ ] a\n  - [ ] a1\n- [ ] b', 2, 1, 'inside')
+  assert.equal(deeper.value, '- [ ] a\n  - [ ] a1\n    - [ ] b')
+  assert.equal(deeper.index, 2)
+})
+check('a drop on a row or its own sub-tasks is refused', () => {
+  assert.equal(canDropTask(ROWS, 0, 0), false)
+  assert.equal(canDropTask(ROWS, 0, 1), false)
+  assert.equal(canDropTask(ROWS, 1, 0), true)
+  assert.equal(canDropTask(ROWS, 3, 0), true)
+  assert.equal(canDropTask(ROWS, 9, 0), false)
+  assert.equal(canDropTask(ROWS, 0, 9), false)
+})
+check('removing an emptied row keeps its sub-tasks by lifting them a level', () => {
+  const removed = removeTask(ROWS, 0)
+  assert.equal(removed.value.split('\n')[0], '- [ ] alpha child')
+  assert.equal(removed.index, 0)
+  const empty = '- [ ] a\n- [ ]\n- [ ] b'
+  assert.equal(removeTask(empty, 1).value, '- [ ] a\n- [ ] b')
+  assert.equal(removeTask(empty, 1).index, 1)
 })
 
 // ---------------------------------------------------------------------------
@@ -627,13 +827,140 @@ check('markdown view folds h1–h3 with a triangle toggle and keeps checkboxes i
   assert.match(mdViewHtml, /<path d="M4.5 2.4 L13.2 8 L4.5 13.6 Z"><\/path>/)
   assert.match(mdViewHtml, /transform:rotate\(90deg\)/)
   assert.match(mdViewHtml, /<h1 class="dsh-kanban-sec-title">One<\/h1>/)
-  assert.match(mdViewHtml, /<input type="checkbox" data-task-index="0">/)
+  assert.match(mdViewHtml, /<input type="checkbox" data-task-index="0"\s*\/?>/)
   assert.doesNotMatch(mdViewHtml, /disabled/)
+  // Task rows are React rows now, so the text sits in its own span.
+  assert.match(mdViewHtml, /<li class="dsh-kanban-task"><input[^>]*\/?><span>task<\/span><\/li>/)
 })
 const h4Html = ReactDOMServer.renderToStaticMarkup(
   React.createElement(internals.MarkdownView, { text: '#### Four\n\nbody', projectKey: 'p2' }),
 )
 check('h4+ headings are not foldable', () => assert.doesNotMatch(h4Html, /data-fold-index/))
+
+// The read view on a writable board: task rows edit in place.
+const editableViewHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.MarkdownView, {
+    text: '## Steps\n\n- [ ] alpha\n  - [ ] beta\n\nprose',
+    projectKey: 'p3',
+    onToggleTask: () => {},
+    onChangeNotes: () => {},
+    t: (key) => key,
+  }),
+)
+check('a writable notes view makes its task rows draggable and editable', () => {
+  assert.match(editableViewHtml, /<li class="dsh-kanban-task" draggable="true">/)
+  assert.match(editableViewHtml, /<li class="dsh-kanban-task"[^>]*><input[^>]*\/?><span>alpha<\/span>/)
+  assert.match(editableViewHtml, /<ul class="dsh-kanban-tasks"><li[^>]*><input[^>]*\/?><span>beta<\/span><\/li><\/ul>/)
+  // Nested rows are draggable too, and the row text stays a click target.
+  assert.equal((editableViewHtml.match(/draggable="true"/g) ?? []).length, 2)
+})
+check('only a tile with nothing on it ends with the add-task control', () => {
+  const blankViewHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.MarkdownView, { text: '', projectKey: 'p4', onToggleTask: () => {}, onChangeNotes: () => {}, t: (key) => key }),
+  )
+  assert.match(blankViewHtml, /class="dsh-kanban-md-add"><button[^>]*class="dsh-kanban-add-task"[^>]*>/)
+  assert.match(blankViewHtml, /<span>addTask<\/span>/)
+  assert.match(blankViewHtml, /title="addTaskHint"/)
+  // Notes that render something keep their tile clean: new tasks come from typing.
+  assert.doesNotMatch(editableViewHtml, /dsh-kanban-add-task/)
+  // A read-only view has no add control and no draggable rows either.
+  assert.doesNotMatch(mdViewHtml, /dsh-kanban-add-task|draggable="true"/)
+})
+check('task editor and drag affordances are styled like the rest of the board', () => {
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*width: 100%;[^}]*text-indent: 0;[^}]*\}/)
+  // The field is the text: no border, no focus ring, only a deeper background,
+  // and its padding is offset by the margin so the glyphs do not move.
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*margin: 0 0 0 -2px; padding: 0 2px;[^}]*border: 0;[^}]*background: var\(--dsw-alias-interactive-bg-active/)
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*outline: none; box-shadow: none;/)
+  assert.doesNotMatch(source, /\.dsh-kanban-task-input[^{]*:focus[^{]*\{[^}]*box-shadow/)
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-before \{\s*box-shadow: inset 0 2px 0 0/)
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-after \{\s*box-shadow: inset 0 -2px 0 0/)
+  // Nesting is marked with the same line as a reorder, only indented to the
+  // child level; it never becomes a block that covers the row.
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-inside \{\s*background-image: linear-gradient\(\s*var\(--dsw-alias-state-business-primary/)
+  assert.match(
+    source,
+    /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-inside \{[^}]*background-position: var\(--dsh-kanban-task-step, 15px\) 100%;[^}]*background-size: calc\(100% - var\(--dsh-kanban-task-step, 15px\)\) 2px;/,
+  )
+  assert.doesNotMatch(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-inside \{[^}]*background: var\(--dsw-alias-interactive/)
+  assert.doesNotMatch(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-inside \{[^}]*box-shadow/)
+  assert.match(source, /\.dsh-kanban-add-task \{[^}]*cursor: pointer;/)
+  assert.match(source, /\.dsh-kanban-add-task:hover,\s*\.dsh-kanban-add-task:focus-visible \{[^}]*background: var\(--dsw-alias-interactive-bg-hover/)
+  // Every tile tints its own status colour into the background, very lightly,
+  // and puts the same hue into its drop shadow instead of a coloured left edge.
+  const tintRules = source
+    .split('}')
+    .map((chunk) => chunk.trim())
+    .filter((chunk) => /\.dsh-kanban-card:has\(\.dsh-kanban-status\.is-/.test(chunk) && /background-image: linear-gradient/.test(chunk))
+  assert.equal(tintRules.length, 8) // four statuses, light and dark palettes
+  for (const rule of tintRules) {
+    const alpha = Number(/background-image: linear-gradient\(rgba\(\d+, \d+, \d+, ([\d.]+)\)/.exec(rule)[1])
+    // The dark palette needs a touch more alpha to read at all; both stay faint.
+    const limit = rule.includes('body[data-ds-dark-theme]') ? 0.06 : 0.04
+    assert.ok(alpha <= limit, `${rule.slice(0, 60)} → ${alpha}`)
+    assert.match(rule, /--tile-glow: rgba\(\d+, \d+, \d+, [\d.]+\)/, rule.slice(0, 60))
+  }
+  // The thick status edges are gone; the card shadow is what carries the colour.
+  assert.doesNotMatch(source, /\.dsh-kanban-card:has\([^)]*\) \{ border-left: 3px solid/)
+  assert.doesNotMatch(source, /\.dsh-kanban-card:has\([^)]*\) \{ border-left-color:/)
+  assert.match(source, /\.dsh-kanban-card,\n\.dsh-kanban-editor \{[^}]*--tile-glow: transparent;/)
+  assert.match(source, /\.dsh-kanban-card,\n\.dsh-kanban-editor \{[^}]*box-shadow: [^}]*var\(--tile-glow\)/)
+  assert.match(source, /\.dsh-kanban-card:hover \{[^}]*box-shadow: [^}]*var\(--tile-glow\)/)
+
+  // The drag grip and its reserved gutter are gone: rows sit at their old indent
+  // and dragging is done on the row itself.
+  assert.doesNotMatch(source, /li\.dsh-kanban-task\[draggable="true"\]::after/)
+  assert.doesNotMatch(source, /li\.dsh-kanban-task\[draggable="true"\]::before/)
+})
+const blankEditableCardHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.ProjectCard, {
+    project: { ...project, notes: '' },
+    t,
+    onEdit: () => {},
+    onToggleTask: () => {},
+    onNotesChange: () => {},
+    onDelete: () => {},
+    onCycleStatus: () => {},
+  }),
+)
+const filledEditableCardHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.ProjectCard, {
+    project,
+    t,
+    onEdit: () => {},
+    onToggleTask: () => {},
+    onNotesChange: () => {},
+    onDelete: () => {},
+    onCycleStatus: () => {},
+  }),
+)
+check('a writable tile with no notes offers the add-task row instead of a hint', () => {
+  assert.doesNotMatch(blankEditableCardHtml, /noNotes/)
+  assert.match(blankEditableCardHtml, /dsh-kanban-add-task/)
+})
+check('a writable tile with notes has no add-task row', () => {
+  assert.match(filledEditableCardHtml, /dsh-kanban-md/)
+  assert.doesNotMatch(filledEditableCardHtml, /dsh-kanban-add-task/)
+  // Without a write-back handler a blank tile still explains itself.
+  const readOnlyBlankHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectCard, {
+      project: { ...project, notes: '' },
+      t,
+      onEdit: () => {},
+      onToggleTask: () => {},
+      onDelete: () => {},
+      onCycleStatus: () => {},
+    }),
+  )
+  assert.match(readOnlyBlankHtml, /noNotes/)
+  assert.doesNotMatch(readOnlyBlankHtml, /dsh-kanban-add-task/)
+})
+check('the en and zh dictionaries carry the same keys', () => {
+  const english = Object.keys(internals.DICTIONARIES.en).sort()
+  const chinese = Object.keys(internals.DICTIONARIES.zh).sort()
+  assert.equal(chinese.join(','), english.join(','))
+  for (const key of ['addTask', 'addTaskHint', 'taskInputLabel', 'taskEditHint']) assert.ok(english.includes(key), key)
+})
 const groupHtml = ReactDOMServer.renderToStaticMarkup(
   React.createElement(internals.GroupSection, {
     group: internals.DEFAULT_GROUPS[0],
@@ -710,7 +1037,25 @@ check('task lists are the default inline shape, with the checkbox on the text li
   assert.doesNotMatch(html, /dsh-kanban-tasks/)
   const tasks = internals.renderMarkdown('- [ ] 量化开发\n- [] 验证\n- [x] 已完成')
   assert.match(tasks, /<ul class="dsh-kanban-tasks">/)
-  assert.match(source, /\.dsh-kanban-md \.dsh-kanban-tasks > li\.dsh-kanban-task \{ display: flex; align-items: flex-start; gap: 8px; \}/)
+  // The checkbox hangs in a column of its own — box plus gap — so wrapped text
+  // lines up under the text instead of under the box.
+  assert.match(source, /--dsh-kanban-task-column: 23px;/)
+  assert.match(
+    source,
+    /\.dsh-kanban-md \.dsh-kanban-tasks > li\.dsh-kanban-task \{\s*padding-left: var\(--dsh-kanban-task-column, 23px\);\s*text-indent: calc\(-1 \* var\(--dsh-kanban-task-column, 23px\)\);\s*margin: 2px 0;\s*\}/,
+  )
+  // A sub-list is a block under the task row, so it starts on its own line
+  // instead of sharing the parent's line; its rows hang-indent their checkboxes.
+  assert.match(source, /\.dsh-kanban-task > ul, [^{]*\.dsh-kanban-task > ol \{[^}]*text-indent: 0;/)
+  // Every task list level keeps its original indent: no grip gutter to reserve.
+  assert.match(source, /\.dsh-kanban-md \.dsh-kanban-tasks \{ padding-left: 2px; \}/)
+  // A nested level steps in by 15px instead of a whole 23px checkbox column:
+  // the sub-list shifts back by the difference, so narrow tiles stay usable.
+  assert.match(source, /--dsh-kanban-task-step: 15px;/)
+  assert.match(
+    source,
+    /\.dsh-kanban-task > ul\.dsh-kanban-tasks,[\s\S]*?\{\s*padding-left: 0;\s*margin-left: calc\(var\(--dsh-kanban-task-step, 15px\) - var\(--dsh-kanban-task-column, 23px\)\);/,
+  )
 })
 const fakeCtx = {
   locale: { subscribe: () => () => {} },
@@ -1008,13 +1353,13 @@ check('registers one keyed main page', () => {
   const element = entry.component({})
   assert.equal(element.type, internals.KanbanPage)
 })
-check('registers the weekly main page', () => {
+check('registers the weekly main page as the live-first timeline', () => {
   const entry = registrations.find(
     (item) => item.options.name === 'main' && item.options.key === 'weekly-snapshot',
   )
   assert.ok(entry)
   const element = entry.component({})
-  assert.equal(element.type, internals.WeeklyPage)
+  assert.equal(element.type, internals.WeeklyPanel)
 })
 check('panel glyph renders at a requested size', () => {
   const entry = registrations.find((item) => item.options.name === 'sidebar.panellist')
@@ -1023,9 +1368,9 @@ check('panel glyph renders at a requested size', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 7.5 Weekly community heatmap (client half)
+// 7.5 Weekly page (client half)
 // ---------------------------------------------------------------------------
-console.log('\nweekly community heatmap')
+console.log('\nweekly page')
 const ghColumn = (start, counts) =>
   counts.map((count, index) => {
     const date = new Date(`${start}T00:00:00Z`)
@@ -1038,7 +1383,7 @@ const ghColumn = (start, counts) =>
       pullRequests: 0,
       issues: 0,
       reviews: count,
-      outside: date.toISOString().slice(0, 10) < '2026-11-01' || date.toISOString().slice(0, 10) > '2026-11-30',
+      outside: false,
     }
   })
 const ghPayload = {
@@ -1057,26 +1402,23 @@ const ghPayload = {
     { repo: 'sgl-project/sglang', contributions: 7, commits: 4, pullRequests: 1, issues: 1, reviews: 1 },
   ],
   days: ghColumn('2026-11-16', [1, 0, 2, 0, 1, 1, 0]),
-  weeks: [
-    { start: '2026-10-19', days: ghColumn('2026-10-19', [0, 0, 0, 0, 0, 0, 0]) },
-    { start: '2026-10-26', days: ghColumn('2026-10-26', [0, 0, 0, 0, 0, 0, 0]) },
-    { start: '2026-11-02', days: ghColumn('2026-11-02', [0, 1, 0, 2, 0, 0, 0]) },
-    { start: '2026-11-09', days: ghColumn('2026-11-09', [4, 0, 3, 0, 1, 0, 0]) },
-    { start: '2026-11-16', days: ghColumn('2026-11-16', [1, 0, 2, 0, 1, 1, 0]) },
-    { start: '2026-11-23', days: ghColumn('2026-11-23', [0, 0, 0, 0, 0, 0, 0]) },
-    { start: '2026-11-30', days: ghColumn('2026-11-30', [0, 0, 0, 0, 0, 0, 0]) },
-    { start: '2026-12-07', days: ghColumn('2026-12-07', [0, 0, 0, 0, 0, 0, 0]) },
+  history: [
+    { week: '2026-W47', commits: 3, pullRequests: 1, reviews: 1, contributions: 5 },
+    { week: '2026-W46', commits: 4, pullRequests: 2, reviews: 7, contributions: 13 },
+    { week: '2026-W45', commits: 1, pullRequests: 0, reviews: 2, contributions: 3 },
+    { week: '2026-W44', commits: 0, pullRequests: 1, reviews: 0, contributions: 1 },
   ],
   fetchedAt: '2026-11-20T08:00:00.000Z',
 }
-check('the community payload is normalized for the month heatmap', () => {
+check('the community payload is normalized for the week strip', () => {
   const result = internals.weeklyNormalizeGithub(ghPayload, '2026-W47')
   assert.equal(result.state, 'ready')
-  assert.equal(result.data.month, '2026-11')
-  assert.equal(result.data.weeks.length, 8)
-  assert.equal(result.data.weeks[4].days[0].count, 1)
-  assert.equal(result.data.weeks[0].days[0].outside, true)
-  assert.equal(result.data.weeks[4].days[0].outside, false)
+  assert.equal(result.data.history.length, 4)
+  assert.equal(result.data.history[0].week, '2026-W47')
+  assert.equal(result.data.history[0].commits, 3)
+  assert.equal(result.data.history[1].reviews, 7)
+  assert.equal(result.data.days.length, 7)
+  assert.equal(result.data.days[2].count, 2)
   assert.equal(result.data.totals.contributions, 18)
   // totals are re-summed from the four kinds, so a partial host payload still adds up
   assert.equal(result.data.weekTotals.contributions, 5)
@@ -1089,103 +1431,336 @@ check('a failed GitHub payload keeps its error code', () => {
   assert.equal(internals.weeklyNormalizeGithub({ ok: false, error: 'gh-missing' }, '2026-W47').error, 'gh-missing')
   assert.equal(internals.weeklyNormalizeGithub({ ok: false, error: 'gh-unauthenticated' }, '2026-W47').error, 'gh-unauthenticated')
   assert.equal(internals.weeklyNormalizeGithub(null, '2026-W47').error, 'load-failed')
-  assert.equal(internals.weeklyNormalizeGithub({ ok: true, weeks: [] }, '2026-W47').error, 'load-failed')
+  assert.equal(internals.weeklyNormalizeGithub({ ok: true, days: [] }, '2026-W47').error, 'load-failed')
 })
-check('the calendar keeps the weeks that touch the month, in order', () => {
-  const data = internals.weeklyNormalizeGithub(ghPayload, '2026-W47').data
-  const rows = internals.weeklyCalendarRows(data)
-  assert.equal(rows.length, 6)
-  // Cross-realm arrays (the bundle runs in a VM), so compare serialized values.
-  assert.equal(
-    rows.map((row) => row.start).join(','),
-    '2026-10-26,2026-11-02,2026-11-09,2026-11-16,2026-11-23,2026-11-30',
+check('a payload without a history falls back to this week alone', () => {
+  const legacy = { ...ghPayload, history: undefined }
+  const data = internals.weeklyNormalizeGithub(legacy, '2026-W47').data
+  assert.equal(data.history.length, 1)
+  assert.equal(data.history[0].week, '2026-W47')
+  assert.equal(data.history[0].commits, 3)
+})
+check('a payload without day levels still paints the week strip', () => {
+  const legacy = {
+    ...ghPayload,
+    days: ghColumn('2026-11-16', [0, 1, 0, 2, 4, 0, 0]).map(({ level, ...day }) => day),
+  }
+  const data = internals.weeklyNormalizeGithub(legacy, '2026-W47').data
+  assert.equal(data.days.map((day) => day.level).join(','), '0,1,0,2,4,0,0')
+})
+
+const weeklyFixture = {
+  ok: true,
+  snapshot: {
+    week: '2026-W48',
+    start: '2026-11-23',
+    end: '2026-11-29',
+    generated: '2026-11-30 08:01 Asia/Shanghai',
+    board: { total: 9, idea: 1, active: 2, paused: 4, done: 2 },
+    counts: { finished: 3, new: 0, touched: 5 },
+    finished: [
+      { title: '权重问题fix', date: '2026-11-27', group: 'Work' },
+      { title: '内转新员工持证', date: '2026-11-28', group: 'Others' },
+      { title: 'GLM5.3-flash PD分离支持', date: '2026-11-23', group: 'Work' },
+    ],
+    inProgress: [
+      {
+        title: 'RP4 W8A8C8量化',
+        group: 'Work',
+        date: '2026-11-28',
+        tasks: [
+          { done: true, text: 'INT8 index 量化验证通过' },
+          { done: false, text: 'sglang PR合入' },
+        ],
+        refs: ['sglang#53662', 'sgl-kernel-npu#1054'],
+      },
+      {
+        title: 'GLM5.1 用例看护',
+        group: 'Work',
+        date: '2026-11-16',
+        tasks: [
+          { done: false, text: '重跑 128K 用例' },
+          { done: true, text: '128K 性能问题' },
+        ],
+        refs: [],
+      },
+    ],
+  },
+  previous: {
+    week: '2026-W47',
+    board: { total: 13, idea: 2, active: 7, paused: 4, done: 0 },
+    counts: { finished: 2, new: 5, touched: 9 },
+  },
+  weeks: ['2026-W47', '2026-W48'],
+  source: { file: '2026-W48.md', files: 4 },
+}
+const weeklyData = internals.weeklyNormalizePayload(weeklyFixture).data
+check('the snapshot payload carries the week\'s work, not only the counts', () => {
+  assert.ok(weeklyData)
+  assert.equal(weeklyData.inProgress.length, 2)
+  assert.equal(weeklyData.inProgress[0].tasks.length, 2)
+  assert.equal(weeklyData.inProgress[0].tasks[1].done, false)
+  assert.equal(weeklyData.inProgress[0].refs[0], 'sglang#53662')
+  assert.equal(weeklyData.inProgress[1].group, 'Work')
+  assert.equal(weeklyData.previous.counts.finished, 2)
+})
+check('the seated fallback still normalizes without the new sections', () => {
+  const legacy = internals.weeklyNormalizePayload({
+    ok: true,
+    snapshot: {
+      week: '2026-W45',
+      start: '2026-11-02',
+      end: '2026-11-08',
+      board: { total: 16, idea: 2, active: 11, paused: 0, done: null },
+      counts: { finished: 4, new: 17, touched: 16 },
+      finished: [],
+    },
+  }).data
+  assert.equal(legacy.inProgress.length, 0)
+})
+check('the summary draws the board as a donut and names what finished', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklySummary, {
+      board: weeklyData.board,
+      finished: weeklyData.finished.map((entry) => entry.title),
+      newNames: [],
+      newCount: weeklyData.counts.new,
+      t,
+    }),
   )
-  // The first row starts in October: only its November day is "in month".
-  assert.equal(rows[0].days[0].date, '2026-10-26')
-  assert.equal(rows[0].days[0].inMonth, false)
-  assert.equal(rows[0].days[6].date, '2026-11-01')
-  assert.equal(rows[0].days[6].inMonth, true)
-  assert.equal(rows[0].isCurrent, false)
-  // The selected week (2026-W47) is row 3.
-  assert.equal(rows[3].isCurrent, true)
-  assert.equal(internals.weeklyCalendarRows(null).length, 0)
+  assert.match(html, /dsh-weekly-summary/)
+  // One arc per non-zero status, all four in the board's own colours.
+  assert.equal((html.match(/dsh-weekly-donut-seg/g) ?? []).length, 4)
+  assert.match(html, /dsh-weekly-donut-seg is-idea/)
+  assert.match(html, /dsh-weekly-donut-seg is-paused/)
+  assert.match(html, /dsh-weekly-status-key is-done/)
+  assert.match(html, /dsh-weekly-status-value">4</)
+  assert.match(html, /dsh-weekly-donut-total">9</)
+  assert.match(html, /role="img"/)
+  // The week's finished projects are written out by name, not counted.
+  assert.match(html, /dsh-weekly-changes-title/)
+  assert.match(html, /dsh-weekly-change-chip">权重问题fix</)
+  assert.equal((html.match(/dsh-weekly-change-chip/g) ?? []).length, 3)
+  // The snapshot only counts new projects, so that row has no names to show.
+  assert.match(html, /dsh-weekly-change-empty/)
 })
+check('in-progress projects lead with their open checks', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyInProgress, { data: weeklyData, t }))
+  assert.match(html, /dsh-weekly-project/)
+  assert.match(html, /RP4 W8A8C8量化/)
+  // The open check comes before the done one, and carries the next-action mark.
+  assert.ok(html.indexOf('sglang PR合入') < html.indexOf('INT8 index 量化验证通过'))
+  assert.doesNotMatch(html, /dsh-weekly-task is-next/)
+  assert.match(html, /dsh-weekly-task is-done/)
+  assert.match(html, /dsh-weekly-task is-done/)
+  assert.match(html, /dsh-weekly-ref">sglang#53662</)
+  // GLM5.1 has been quiet for 13 days: the tag makes the stale project visible.
+  assert.equal(internals.weeklyAgeDays(weeklyData.end, '2026-11-16'), 13)
+  assert.match(html, /dsh-weekly-stale/)
+})
+check('the page no longer renders the plan or the prose review', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPage, { t }))
+  assert.doesNotMatch(html, /dsh-weekly-next/)
+  assert.doesNotMatch(html, /dsh-weekly-review/)
+})
+check('an empty week hides the in-progress section', () => {
+  const empty = { ...weeklyData, inProgress: [] }
+  assert.equal(ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyInProgress, { data: empty, t })), '')
+})
+
 const ghReady = { state: 'ready', data: internals.weeklyNormalizeGithub(ghPayload, '2026-W47').data, error: null }
-const ghHtml = ReactDOMServer.renderToStaticMarkup(
-  React.createElement(internals.WeeklyGithubCard, { github: ghReady, t, onRetry: () => {} }),
-)
-check('the calendar card renders day tiles, legend and communities', () => {
-  assert.match(ghHtml, /dsh-weekly-github/)
-  assert.match(ghHtml, /dsh-weekly-calendar-month/)
-  assert.doesNotMatch(ghHtml, /dsh-weekly-github-sub/)
-  assert.doesNotMatch(ghHtml, /githubSource/)
-  assert.match(ghHtml, /dsh-weekly-github-periods/)
-  assert.match(ghHtml, /dsh-weekly-period is-week/)
-  assert.match(ghHtml, /dsh-weekly-stats/)
-  assert.match(ghHtml, /dsh-weekly-stat-value/)
-  assert.match(ghHtml, /dsh-weekly-github-side/)
-  assert.match(ghHtml, /dsh-weekly-community-grid/)
-  assert.match(ghHtml, /dsh-weekly-community-stats/)
-  assert.match(ghHtml, /dsh-weekly-community-owner/)
-  assert.match(ghHtml, /githubCommits/)
-  assert.match(ghHtml, /githubPullRequests/)
-  assert.match(ghHtml, /githubReviews/)
-  assert.match(ghHtml, /is-level-4|is-level-3/)
-  assert.match(ghHtml, /dsh-weekly-calendar-row is-current/)
-  assert.match(ghHtml, /githubLess/)
-  assert.match(ghHtml, /githubMore/)
-  assert.match(ghHtml, /githubCommunities/)
-  assert.match(ghHtml, /sgl-kernel-npu/)
-  assert.match(ghHtml, /sgl-project\//)
-  assert.match(ghHtml, /githubThisMonth/)
-  assert.match(ghHtml, /githubThisWeek/)
-  assert.match(ghHtml, /is-outside/)
-  assert.match(ghHtml, /role="img"/)
-  assert.match(ghHtml, /title="/)
-  // Counts stay on hover only: no number is printed inside a day tile.
-  assert.doesNotMatch(ghHtml, /dsh-weekly-day-count/)
-  assert.doesNotMatch(ghHtml, /dsh-weekly-github-total/)
-  // 6 calendar rows × 7 day tiles, plus the 5 legend swatches
-  assert.equal((ghHtml.match(/dsh-weekly-(?:day|legend-swatch) is-level-/g) ?? []).length, 47)
-  // Three numbers for the month, three per community, three for the week.
-  assert.equal((ghHtml.match(/dsh-weekly-stat-value/g) ?? []).length, 12)
+check('the code band renders the week strip, totals and communities', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyCode, { github: ghReady, t, onRetry: () => {} }),
+  )
+  assert.match(html, /dsh-weekly-code/)
+  assert.match(html, /dsh-weekly-week-cells/)
+  assert.match(html, /dsh-weekly-week-cell is-level-2/)
+  assert.match(html, /title="githubCell"/)
+  // The page title already names the week; the strip carries no second label.
+  assert.doesNotMatch(html, /dsh-weekly-week-label/)
+  // Three metric groups, each with this week and the three before it.
+  assert.match(html, /dsh-weekly-code-chart/)
+  assert.equal((html.match(/dsh-weekly-bar-group"/g) ?? []).length, 3)
+  assert.equal((html.match(/dsh-weekly-bar-col/g) ?? []).length, 12)
+  assert.equal((html.match(/dsh-weekly-bar-fill is-week-/g) ?? []).length, 12)
+  assert.equal((html.match(/dsh-weekly-bar-count/g) ?? []).length, 12)
+  assert.match(html, /dsh-weekly-bar-count">3</)
+  assert.match(html, /thisWeek/)
+  assert.match(html, /lastWeek/)
+  assert.match(html, /weeksAgo/)
+  // Oldest first: the legend runs from pale to strong as well.
+  assert.ok(html.indexOf('weeksAgo') < html.indexOf('lastWeek'))
+  assert.ok(html.indexOf('lastWeek') < html.lastIndexOf('thisWeek'))
+  assert.equal((html.match(/dsh-weekly-bar-key/g) ?? []).length, 4)
+  // One stacked column per community: commits / PRs / reviews.
+  assert.match(html, /dsh-weekly-comm-list/)
+  assert.equal((html.match(/dsh-weekly-comm-row/g) ?? []).length, 2)
+  assert.equal((html.match(/dsh-weekly-comm-seg/g) ?? []).length, 6)
+  assert.match(html, /dsh-weekly-comm-key is-prs/)
+  assert.match(html, /dsh-weekly-comm-counts">6 \u00b7 2 \u00b7 3</)
+  assert.match(html, /sgl-kernel-npu/)
+  assert.match(html, /commitsValue|prValue|reviewsValue/)
+  assert.match(html, /githubCommunities/)
+  assert.match(html, /weekChartAria/)
 })
-check('a month without community activity says so', () => {
+check('a live code band dims the days that have not happened yet', () => {
+  const future = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10)
+  const payload = { ...ghPayload, days: ghColumn(future, [1, 0, 0, 0, 0, 0, 0]) }
+  const data = internals.weeklyNormalizeGithub(payload, '2026-W47').data
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyCode, {
+      github: { state: 'ready', data, error: null },
+      live: true,
+      t,
+      onRetry: () => {},
+    }),
+  )
+  assert.match(html, /dsh-weekly-week-cell is-level-1 is-future/)
+  assert.equal((html.match(/is-future/g) ?? []).length, 7)
+})
+check('a quiet week without community activity says so', () => {
   const empty = internals.weeklyNormalizeGithub({ ...ghPayload, communities: [] }, '2026-W47').data
   const html = ReactDOMServer.renderToStaticMarkup(
-    React.createElement(internals.WeeklyGithubCard, { github: { state: 'ready', data: empty, error: null }, t, onRetry: () => {} }),
+    React.createElement(internals.WeeklyCode, { github: { state: 'ready', data: empty, error: null }, t, onRetry: () => {} }),
   )
   assert.match(html, /githubNoCommunity/)
 })
 check('missing gh shows a setup hint with a retry button', () => {
   const html = ReactDOMServer.renderToStaticMarkup(
-    React.createElement(internals.WeeklyGithubCard, { github: { state: 'error', data: null, error: 'gh-missing' }, t, onRetry: () => {} }),
+    React.createElement(internals.WeeklyCode, { github: { state: 'error', data: null, error: 'gh-missing' }, t, onRetry: () => {} }),
   )
   assert.match(html, /githubMissing/)
   assert.match(html, /retry/)
 })
 check('an unauthenticated gh names the login step', () => {
   const html = ReactDOMServer.renderToStaticMarkup(
-    React.createElement(internals.WeeklyGithubCard, { github: { state: 'error', data: null, error: 'gh-unauthenticated' }, t, onRetry: () => {} }),
+    React.createElement(internals.WeeklyCode, { github: { state: 'error', data: null, error: 'gh-unauthenticated' }, t, onRetry: () => {} }),
   )
   assert.match(html, /githubUnauthenticated/)
-  assert.doesNotMatch(html, /dsh-weekly-calendar/)
+  assert.doesNotMatch(html, /dsh-weekly-week-cells/)
 })
-check('the loading state renders a quiet status instead of the grid', () => {
+check('the loading state renders a quiet status instead of the strip', () => {
   const html = ReactDOMServer.renderToStaticMarkup(
-    React.createElement(internals.WeeklyGithubCard, { github: { state: 'loading', data: null, error: null }, t, onRetry: () => {} }),
+    React.createElement(internals.WeeklyCode, { github: { state: 'loading', data: null, error: null }, t, onRetry: () => {} }),
   )
   assert.match(html, /githubLoading/)
-  assert.doesNotMatch(html, /dsh-weekly-calendar/)
+  assert.doesNotMatch(html, /dsh-weekly-week-cells/)
 })
 
 check('the weekly page offers a button to reveal the report location', () => {
   const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPage, { t }))
   assert.match(html, /dsh-weekly-actions/)
   assert.match(html, /openLocation/)
+  assert.match(html, /dsh-weekly-meta/)
+  assert.match(html, /generated/)
   // The source path line is gone: the button replaces it.
   assert.doesNotMatch(html, /weekly\/2026-W46\.md/)
-  assert.doesNotMatch(html, /dsh-weekly-meta/)
+})
+
+// ---------------------------------------------------------------------------
+// 7.6 This week page (client half)
+// ---------------------------------------------------------------------------
+console.log('\nthis week page')
+const thisWeekPayload = {
+  ok: true,
+  week: '2026-W49',
+  start: '2026-11-30',
+  end: '2026-12-06',
+  generated: '2026-12-04T02:00:00.000Z',
+  counts: { finished: 2, new: 1, touched: 5, archived: 1 },
+  board: { total: 9, idea: 1, active: 2, paused: 4, done: 2 },
+  newProjects: [{ title: 'Delta', group: 'Work', date: '2026-12-02' }],
+  done: [
+    { title: 'Alpha', group: 'Work', date: '2026-12-03', archived: false },
+    { title: 'Gamma', group: 'Work', date: '2026-12-02', archived: true },
+  ],
+  active: [
+    {
+      title: 'Beta',
+      group: 'Learn',
+      date: '2026-12-04',
+      notes: '- [ ] open one\n- [x] done one\n- [ ] open two',
+    },
+  ],
+}
+const thisWeekData = internals.thisWeekNormalizePayload(thisWeekPayload).data
+check('the live payload keeps the week, the numbers and the work', () => {
+  assert.equal(thisWeekData.week, '2026-W49')
+  assert.equal(thisWeekData.counts.finished, 2)
+  assert.equal(thisWeekData.counts.touched, 5)
+  assert.equal(thisWeekData.done.length, 2)
+  assert.equal(thisWeekData.done[1].archived, true)
+  assert.equal(thisWeekData.active[0].title, 'Beta')
+  assert.equal(thisWeekData.board.total, 9)
+  assert.equal(thisWeekData.board.done, 2)
+  assert.equal(thisWeekData.newProjects[0].title, 'Delta')
+})
+check('a broken live payload is rejected', () => {
+  assert.equal(internals.thisWeekNormalizePayload(null).error, 'load-failed')
+  assert.equal(internals.thisWeekNormalizePayload({ ok: false }).error, 'load-failed')
+  assert.equal(internals.thisWeekNormalizePayload({ ok: true, week: 'nope' }).error, 'load-failed')
+})
+check('live projects turn their checks into tasks', () => {
+  const projects = internals.thisWeekProjects(thisWeekData.active)
+  assert.equal(projects.length, 1)
+  assert.equal(projects[0].tasks.length, 3)
+  assert.equal(projects[0].tasks[0].done, false)
+  assert.equal(projects[0].tasks[1].done, true)
+})
+check('the live summary names the finished and the new projects', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklySummary, {
+      board: thisWeekData.board,
+      finished: thisWeekData.done.map((entry) => entry.title),
+      newNames: thisWeekData.newProjects.map((entry) => entry.title),
+      newCount: thisWeekData.counts.new,
+      t,
+    }),
+  )
+  assert.match(html, /dsh-weekly-summary/)
+  assert.equal((html.match(/dsh-weekly-donut-seg/g) ?? []).length, 4)
+  assert.match(html, /dsh-weekly-donut-total">9</)
+  assert.match(html, /dsh-weekly-change-chip">Alpha</)
+  assert.match(html, /dsh-weekly-change-chip">Gamma</)
+  assert.match(html, /dsh-weekly-change-chip">Delta</)
+})
+check('the live page reuses the in-progress section', () => {
+  const projects = internals.thisWeekProjects(thisWeekData.active)
+  const progress = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyInProgress, {
+      data: { inProgress: projects, end: '2026-12-04' },
+      t,
+    }),
+  )
+  assert.match(progress, /Beta/)
+  assert.match(progress, /open one/)
+})
+check('the live page opens on its own title until the board answers', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.ThisWeekPage, { t }))
+  assert.match(html, /dsh-weekly-root/)
+  assert.match(html, /2026-W\d{2}/)
+  assert.match(html, /thisWeekLoading/)
+})
+check('the weekly panel opens on the live week, not on an archive page', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPanel, { t }))
+  assert.match(html, /dsh-weekly-root/)
+  assert.match(html, /2026-W\d{2}/)
+  assert.match(html, /thisWeekLoading/)
+})
+check('the live page steps back into the newest snapshot', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ThisWeekPage, { t, onPrevious: () => {} }),
+  )
+  assert.match(html, /aria-label="previousWeek"/)
+})
+check('the newest snapshot steps forward into the live week', () => {
+  const live = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.WeeklyPage, { t, onLive: () => {} }),
+  )
+  assert.match(live, /aria-label="panelThisWeek"/)
+  const end = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPage, { t }))
+  assert.doesNotMatch(end, /aria-label="panelThisWeek"/)
 })
 
 // ---------------------------------------------------------------------------
@@ -1232,6 +1807,93 @@ await checkAsync('health answers', async () => {
   const response = await fetch(base + '/dsh-kanban/api/health')
   assert.equal(response.status, 200)
   assert.deepEqual(await response.json(), { ok: true, route: '/dsh-kanban/api' })
+})
+check('the ISO week range runs Monday to Sunday', () => {
+  const friday = host.currentWeekRange(new Date(2026, 11, 4, 12, 0, 0))
+  assert.equal(friday.week, '2026-W49')
+  assert.equal(friday.start, '2026-11-30')
+  assert.equal(friday.end, '2026-12-06')
+  const sunday = host.currentWeekRange(new Date(2026, 11, 6, 23, 0, 0))
+  assert.equal(sunday.week, '2026-W49')
+  const monday = host.currentWeekRange(new Date(2026, 11, 7, 0, 1, 0))
+  assert.equal(monday.week, '2026-W50')
+})
+check('archive entries are read back from the weekly record', () => {
+  const text = [
+    '# Done projects cleared — 2026-W49',
+    '',
+    '<!-- dsh-kanban:project id=abc -->',
+    '## Shipped thing',
+    '',
+    '- Last edited: 2026-12-02T08:00:00.000Z',
+    '- Created: 2026-11-01T08:00:00.000Z',
+    '- Group: work',
+    '- Archived: 2026-12-04T06:00:00.000Z',
+    '',
+    'notes here',
+    '---',
+    '',
+    '<!-- dsh-kanban:project id=def -->',
+    '## Another',
+    '',
+    '- Last edited: 2026-12-03T08:00:00.000Z',
+    '- Created: 2026-11-02T08:00:00.000Z',
+    '- Group: learn',
+    '- Archived: 2026-12-04T06:00:00.000Z',
+    '',
+  ].join('\n')
+  const entries = host.parseArchiveEntries(text)
+  assert.equal(entries.length, 2)
+  assert.equal(entries[0].id, 'abc')
+  assert.equal(entries[0].title, 'Shipped thing')
+  assert.equal(entries[0].group, 'work')
+  assert.equal(entries[1].date, '2026-12-03')
+})
+check('the live week counts what moved and lists the active work', () => {
+  const now = new Date(2026, 11, 4, 12, 0, 0)
+  const board = {
+    groups: [
+      { id: 'work', title: 'Work' },
+      { id: 'learn', title: 'Learn' },
+    ],
+    projects: [
+      { id: 'a', title: 'Alpha', status: 'done', group: 'work', createdAt: '2026-11-01T08:00:00Z', updatedAt: '2026-12-03T08:00:00Z' },
+      { id: 'b', title: 'Beta', status: 'active', group: 'learn', createdAt: '2026-12-01T08:00:00Z', updatedAt: '2026-12-04T08:00:00Z', notes: '- [ ] open' },
+      { id: 'c', title: 'Old', status: 'active', group: 'work', createdAt: '2026-10-01T08:00:00Z', updatedAt: '2026-11-01T08:00:00Z' },
+    ],
+  }
+  const payload = host.buildThisWeek(
+    board,
+    [{ id: 'z', title: 'Archived thing', group: 'work', date: '2026-12-02' }],
+    now,
+  )
+  assert.equal(payload.week, '2026-W49')
+  assert.equal(payload.counts.finished, 2)
+  assert.equal(payload.counts.new, 1)
+  assert.equal(payload.counts.touched, 3)
+  assert.equal(payload.counts.archived, 1)
+    assert.ok(payload.done.some((entry) => entry.title === 'Archived thing' && entry.archived === true))
+    // The summary's donut reads the board's own status counts.
+    assert.deepEqual(payload.board, { total: 3, idea: 0, active: 2, paused: 0, done: 1 })
+    // The summary names this week's new projects instead of only counting them.
+    assert.equal(payload.newProjects.length, 1)
+    assert.deepEqual(payload.newProjects[0], { title: 'Beta', group: 'Learn', date: '2026-12-01' })
+    assert.equal(payload.active.length, 2)
+  assert.equal(payload.active[0].title, 'Beta')
+  assert.equal(payload.active[0].group, 'Learn')
+})
+await checkAsync('the this-week route answers with the live week', async () => {
+  const response = await fetch(base + '/dsh-kanban/api/this-week')
+  assert.equal(response.status, 200)
+  const payload = await response.json()
+  assert.equal(payload.ok, true)
+  assert.match(payload.week, /^\d{4}-W\d{2}$/)
+  assert.deepEqual(payload.done, [])
+  assert.deepEqual(payload.active, [])
+})
+await checkAsync('the this-week route answers GET only', async () => {
+  const response = await fetch(base + '/dsh-kanban/api/this-week', { method: 'POST' })
+  assert.equal(response.status, 405)
 })
 await checkAsync('empty board reads as an empty board', async () => {
   const response = await fetch(base + '/dsh-kanban/api/board')
@@ -1484,18 +2146,18 @@ check('ISO weeks resolve to Monday through Sunday', () => {
   assert.equal(githubModule.isoWeekDates('2025-W53'), null)
   assert.equal(githubModule.isoWeekDates('2026-W53').start.toISOString().slice(0, 10), '2026-12-28')
 })
-check('the month window runs one whole week past each end of the month', () => {
+check('the month window reaches three weeks back and one week ahead', () => {
   const november = githubModule.monthWindow('2026-W47')
   assert.equal(november.month, '2026-11')
   assert.equal(november.monthStart, '2026-11-01')
   assert.equal(november.monthEnd, '2026-11-30')
-  assert.equal(november.start, '2026-10-19')
+  assert.equal(november.start, '2026-10-05')
   assert.equal(november.end, '2026-12-13')
   // A week that starts in October but ends in November belongs to November.
   assert.equal(githubModule.monthWindow('2026-W45').month, '2026-11')
   // Its Monday decides the month only when the week is entirely in one.
   assert.equal(githubModule.monthWindow('2026-W44').month, '2026-10')
-  assert.equal(githubModule.monthWindow('2026-W44').start, '2026-09-21')
+  assert.equal(githubModule.monthWindow('2026-W44').start, '2026-09-07')
   assert.equal(githubModule.monthWindow('2026-W44').end, '2026-11-08')
   assert.equal(githubModule.monthWindow('nope'), null)
 })
@@ -1577,7 +2239,7 @@ await checkAsync('gh failures are classified for the whole activity fetch', asyn
   const empty = await githubModule.fetchActivity({ ...options, run: async () => ({ ok: true, stdout: JSON.stringify({ data: { viewer: null } }) }) })
   assert.equal(empty.error, 'gh-failed')
 })
-check('the payload keeps the month totals, the padded weeks and the communities', () => {
+check('the payload keeps the month totals, the four-week history and the communities', () => {
   const window = githubModule.monthWindow('2026-W47')
   const data = {
     login: 'octocat',
@@ -1599,12 +2261,16 @@ check('the payload keeps the month totals, the padded weeks and the communities'
   const payload = githubModule.buildPayload(data, window, { allowlist: ['sgl-project/sglang'], auto: true })
   assert.equal(payload.ok, true)
   assert.equal(payload.month, '2026-11')
-  assert.equal(payload.weeks.length, 8)
-  assert.equal(payload.weeks[0].start, '2026-10-19')
-  // The first week is padding: its days stay visible but are marked outside.
-  assert.equal(payload.weeks[0].days[0].outside, true)
-  const november17 = payload.weeks.flatMap((column) => column.days).find((day) => day.date === '2026-11-17')
-  assert.equal(november17.count, 1)
+  // The chart compares this week with the three before it, newest first.
+  assert.deepEqual(
+    payload.history.map((entry) => entry.week),
+    ['2026-W47', '2026-W46', '2026-W45', '2026-W44'],
+  )
+  assert.equal(payload.history[0].commits, 1)
+  assert.equal(payload.history[0].pullRequests, 1)
+  assert.equal(payload.history[0].reviews, 1)
+  assert.equal(payload.history[0].contributions, 3)
+  assert.equal(payload.history[1].contributions, 0)
   // The month totals drop the October commit and the user's own repository.
   assert.equal(payload.totals.contributions, 3)
   assert.equal(payload.totals.commits, 1)
@@ -1613,7 +2279,7 @@ check('the payload keeps the month totals, the padded weeks and the communities'
   // The selected week only sees the week itself.
   assert.equal(payload.weekTotals.contributions, 3)
   assert.equal(payload.weekTotals.commits, 1)
-  // Configured communities stay visible; discovered ones need activity.
+  // Only communities with activity in the selected week get a row.
   assert.deepEqual(
     payload.communities.map((entry) => [entry.repo, entry.contributions]),
     [
@@ -1622,7 +2288,12 @@ check('the payload keeps the month totals, the padded weeks and the communities'
     ],
   )
   assert.equal(payload.days.length, 7)
-  assert.equal(payload.maximum, 1)
+  // The week strip is scaled to its own busiest day, so it always has a shape.
+  assert.equal(payload.days[0].count, 1)
+  assert.equal(payload.days[0].level, 4)
+  assert.equal(payload.days[1].level, 4)
+  assert.equal(payload.days[3].level, 0)
+  assert.equal(payload.days[3].count, 0)
 })
 await checkAsync('the handler fetches a month once, dedupes and reuses it across weeks', async () => {
   const counters = {}
@@ -1633,7 +2304,7 @@ await checkAsync('the handler fetches a month once, dedupes and reuses it across
   assert.equal(left.body.ok, true)
   assert.equal(right.body.ok, true)
   assert.equal(left.body.month, '2026-11')
-  assert.equal(left.body.weeks.length, 8)
+  assert.equal(left.body.history.length, 4)
   assert.equal(counters.authored, 1, 'two concurrent requests share one activity fetch')
   // A different week in the same month reuses the cached activity.
   const other = await callHandler(handler, '/dsh-kanban/api/github?week=2026-W48')
@@ -1850,7 +2521,9 @@ await checkAsync('gh failures surface per ref', async () => {
 })
 await checkAsync('the prs handler caches per ref, dedupes concurrent calls and honors force', async () => {
   const counters = {}
-  const handler = prModule.createPrHandler({}, {}, { run: fakePrGh(counters) })
+  const cacheFile = path.join(home, 'kanban', 'cache', 'prs-handler.json')
+  rmSync(cacheFile, { force: true })
+  const handler = prModule.createPrHandler({}, {}, { run: fakePrGh(counters), cacheFile })
   // `#` must be percent-encoded in a query string, exactly as the client sends it.
   const one = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1')
   const two = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1,c/d#2')
@@ -1867,6 +2540,107 @@ await checkAsync('the prs handler caches per ref, dedupes concurrent calls and h
   const mixed = await callHandler(handler, two)
   assert.equal(counters.queries, 3, 'only the missing ref is fetched')
   assert.deepEqual(mixed.body.prs.map((entry) => entry.ref), ['a/b#1', 'c/d#2'])
+})
+/** Write one cached PR reading, so a test can choose its age. */
+const seedPrCache = (cacheFile, { ref = 'a/b#1', at, triedAt = at, title } = {}) => {
+  const data = prModule.readPrNode(ref, prNodeFixture(ref))
+  if (typeof title === 'string') data.title = title
+  mkdirSync(path.dirname(cacheFile), { recursive: true })
+  const entries = { [ref.toLowerCase()]: { at, triedAt, data } }
+  writeFileSync(cacheFile, JSON.stringify({ version: 1, entries }), 'utf8')
+  return data
+}
+/** Wait for a background pass by polling like the browser does (10ms ticks). */
+const settlePrs = async (handler, url) => {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const next = await callHandler(handler, url)
+    if (next.body.refreshing !== true) return next
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error('the background refresh never settled')
+}
+await checkAsync('a cold page load is answered from the on-disk cache', async () => {
+  const cacheFile = path.join(home, 'kanban', 'cache', 'prs-restart.json')
+  rmSync(cacheFile, { force: true })
+  const counters = {}
+  const url = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1')
+  const warmed = await callHandler(prModule.createPrHandler({}, {}, { run: fakePrGh(counters), cacheFile }), url)
+  assert.equal(warmed.body.prs[0].ok, true)
+  assert.equal(counters.queries, 1)
+  assert.equal(existsSync(cacheFile), true, 'the first pass mirrors itself to disk')
+  // A new host process starts with an empty memory cache; the file answers.
+  const restarted = prModule.createPrHandler({}, {}, {
+    cacheFile,
+    run: async () => {
+      throw new Error('gh must not run for a fresh disk entry')
+    },
+  })
+  const cold = await callHandler(restarted, url)
+  assert.equal(cold.body.prs[0].ok, true)
+  assert.equal(cold.body.prs[0].title, 'PR a/b#1')
+  assert.equal(cold.body.refreshing, false)
+})
+await checkAsync('a stale ref is served at once and refreshed behind the page', async () => {
+  const cacheFile = path.join(home, 'kanban', 'cache', 'prs-stale.json')
+  const old = Date.now() - 10 * 60 * 1000
+  seedPrCache(cacheFile, { at: old, triedAt: old, title: 'old title' })
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const counters = {}
+  const gatedRun = async (args, options) => {
+    await gate
+    return fakePrGh(counters)(args, options)
+  }
+  const handler = prModule.createPrHandler({}, {}, { run: gatedRun, cacheFile })
+  const url = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1')
+  const stale = await callHandler(handler, url)
+  assert.equal(stale.body.prs[0].title, 'old title')
+  assert.equal(stale.body.refreshing, true, 'the stale answer says a refresh is running')
+  release()
+  const settled = await settlePrs(handler, url)
+  assert.equal(settled.body.prs[0].title, 'PR a/b#1')
+  assert.equal(settled.body.refreshing, false)
+})
+await checkAsync('a failed background refresh keeps the last good status', async () => {
+  const cacheFile = path.join(home, 'kanban', 'cache', 'prs-failure.json')
+  const old = Date.now() - 10 * 60 * 1000
+  seedPrCache(cacheFile, { at: old, triedAt: old, title: 'kept title' })
+  const handler = prModule.createPrHandler({}, {}, {
+    cacheFile,
+    run: async () => {
+      throw new Error('gh exploded')
+    },
+  })
+  const url = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1')
+  const stale = await callHandler(handler, url)
+  assert.equal(stale.body.refreshing, true)
+  const settled = await settlePrs(handler, url)
+  assert.equal(settled.body.prs[0].ok, true)
+  assert.equal(settled.body.prs[0].title, 'kept title')
+  assert.equal(settled.body.refreshing, false, 'the cooldown stops a failing refresh from looping')
+})
+await checkAsync('a corrupt cache file is rebuilt instead of breaking the route', async () => {
+  const cacheFile = path.join(home, 'kanban', 'cache', 'prs-corrupt.json')
+  mkdirSync(path.dirname(cacheFile), { recursive: true })
+  writeFileSync(cacheFile, '{not json', 'utf8')
+  const counters = {}
+  const handler = prModule.createPrHandler({}, {}, { run: fakePrGh(counters), cacheFile })
+  const first = await callHandler(handler, '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1'))
+  assert.equal(first.body.prs[0].ok, true)
+  assert.equal(counters.queries, 1)
+})
+await checkAsync('prCacheSeconds: 0 keeps every request live', async () => {
+  const cacheFile = path.join(home, 'kanban', 'cache', 'prs-nocache.json')
+  rmSync(cacheFile, { force: true })
+  const counters = {}
+  const handler = prModule.createPrHandler({}, { prCacheSeconds: 0 }, { run: fakePrGh(counters), cacheFile })
+  const url = '/dsh-kanban/api/prs?refs=' + encodeURIComponent('a/b#1')
+  await callHandler(handler, url)
+  const second = await callHandler(handler, url)
+  assert.equal(second.body.refreshing, false)
+  assert.equal(counters.queries, 2, 'a zero TTL never answers from the cache')
 })
 await checkAsync('the prs route validates method, refs and the github switch', async () => {
   const handler = prModule.createPrHandler({}, {}, { run: async () => { throw new Error('must not call gh') } })
@@ -1899,22 +2673,22 @@ await checkAsync('the prs route is wired into the board server', async () => {
 })
 
 // ---------------------------------------------------------------------------
-// 9. Daily tidy-up into weekly records
+// 9. Tidy-up of finished projects into weekly records
 // ---------------------------------------------------------------------------
 const {
-  runDailySweep,
+  runTidySweep,
   isoWeekKey,
-  localDateKey,
   staleDoneProjects,
   normalizeAutomationState,
   automationEnabled,
   archiveEntryMarkdown,
-  DONE_RETENTION_DAYS,
+  DONE_RETENTION_HOURS,
 } = host
 const kanbanHome = path.join(home, 'kanban')
 const boardFile = path.join(kanbanHome, 'board.json')
 const stateFile = path.join(kanbanHome, 'automation.json')
-const DAY = 24 * 60 * 60 * 1000
+const HOUR = 60 * 60 * 1000
+const DAY = 24 * HOUR
 const isoAt = (date) => date.toISOString()
 const writeBoardFixture = (projects) => {
   mkdirSync(kanbanHome, { recursive: true })
@@ -1923,25 +2697,24 @@ const writeBoardFixture = (projects) => {
 const readBoardFixture = () => JSON.parse(readFileSync(boardFile, 'utf8'))
 const markerCount = (text) => (text.match(/<!-- dsh-kanban:project id=/g) ?? []).length
 
-check('ISO weeks and local days are computed on local calendar dates', () => {
+check('ISO weeks are computed on local calendar dates', () => {
   assert.equal(isoWeekKey(new Date(2026, 10, 6)), '2026-W45')
   assert.equal(isoWeekKey(new Date(2025, 11, 29)), '2026-W01') // Monday of ISO week 1
   assert.equal(isoWeekKey(new Date(2027, 0, 3)), '2026-W53') // Sunday of the last ISO week
-  assert.equal(localDateKey(new Date(2026, 10, 6, 23, 59, 59)), '2026-11-06')
-  assert.equal(DONE_RETENTION_DAYS, 3)
 })
-check('staleDoneProjects only takes done projects past the retention window', () => {
+check('staleDoneProjects keeps done projects for the 48-hour window', () => {
+  assert.equal(DONE_RETENTION_HOURS, 48)
   const now = new Date(2026, 10, 6, 12, 0, 0)
-  const at = (days) => isoAt(new Date(now.getTime() - days * DAY))
+  const hoursAgo = (hours) => isoAt(new Date(now.getTime() - hours * HOUR))
   const projects = [
-    { id: 'exact', status: 'done', updatedAt: at(3) },
-    { id: 'old', status: 'done', updatedAt: at(9) },
-    { id: 'fresh', status: 'done', updatedAt: at(2.5) },
-    { id: 'active', status: 'active', updatedAt: at(9) },
+    { id: 'exact', status: 'done', updatedAt: hoursAgo(48) },
+    { id: 'old', status: 'done', updatedAt: hoursAgo(9 * 24) },
+    { id: 'fresh', status: 'done', updatedAt: hoursAgo(47) },
+    { id: 'active', status: 'active', updatedAt: hoursAgo(9 * 24) },
     { id: 'broken', status: 'done', updatedAt: 'not-a-date' },
   ]
   assert.deepEqual(staleDoneProjects({ projects }, now).map((project) => project.id), ['exact', 'old'])
-  assert.equal(staleDoneProjects({ projects }, now, 10).length, 0)
+  assert.equal(staleDoneProjects({ projects }, now, 30 * 24).length, 0)
 })
 check('archive entries preserve the last edit time and the content', () => {
   const text = archiveEntryMarkdown(
@@ -1963,7 +2736,7 @@ check('archive entries preserve the last edit time and the content', () => {
 })
 check('normalizeAutomationState drops invalid state instead of throwing', () => {
   const state = normalizeAutomationState({
-    lastSweepDate: 'yesterday',
+    lastSweepAt: 'yesterday',
     archived: [
       { id: 'ok', at: '2026-11-01T00:00:00.000Z' },
       { id: 'ok', at: '2026-11-02T00:00:00.000Z' },
@@ -1972,9 +2745,13 @@ check('normalizeAutomationState drops invalid state instead of throwing', () => 
       null,
     ],
   })
-  assert.equal(state.lastSweepDate, null)
+  assert.equal(state.lastSweepAt, null)
   assert.deepEqual(state.archived, [{ id: 'ok', at: '2026-11-01T00:00:00.000Z' }])
   assert.equal(normalizeAutomationState(null).archived.length, 0)
+  assert.equal(
+    normalizeAutomationState({ lastSweepAt: '2026-11-06T04:00:00.000Z' }).lastSweepAt,
+    '2026-11-06T04:00:00.000Z',
+  )
 })
 check('DSH_KANBAN_AUTOMATION=off disables the tidy-up', () => {
   assert.equal(automationEnabled({}), true)
@@ -1985,14 +2762,14 @@ check('DSH_KANBAN_AUTOMATION=off disables the tidy-up', () => {
 })
 await checkAsync('a sweep moves stale done projects into the week record', async () => {
   const now = new Date(2026, 10, 6, 12, 0, 0)
-  const at = (days) => isoAt(new Date(now.getTime() - days * DAY))
+  const hoursAgo = (hours) => isoAt(new Date(now.getTime() - hours * HOUR))
   const notes = '## Result\n\n- [x] shipped\n\nPlus a **paragraph**.'
   writeBoardFixture([
-    { id: 'stale-done', title: 'Stale done', notes, status: 'done', group: 'work', createdAt: at(12), updatedAt: at(4) },
-    { id: 'fresh-done', title: 'Fresh done', notes: 'recent', status: 'done', group: 'work', createdAt: at(12), updatedAt: at(1) },
-    { id: 'stale-active', title: 'Stale active', notes: '', status: 'active', group: 'work', createdAt: at(12), updatedAt: at(10) },
+    { id: 'stale-done', title: 'Stale done', notes, status: 'done', group: 'work', createdAt: hoursAgo(12 * 24), updatedAt: hoursAgo(50) },
+    { id: 'fresh-done', title: 'Fresh done', notes: 'recent', status: 'done', group: 'work', createdAt: hoursAgo(12 * 24), updatedAt: hoursAgo(44) },
+    { id: 'stale-active', title: 'Stale active', notes: '', status: 'active', group: 'work', createdAt: hoursAgo(12 * 24), updatedAt: hoursAgo(10 * 24) },
   ])
-  const result = await runDailySweep(boardFile, { now })
+  const result = await runTidySweep(boardFile, { now })
   assert.equal(result.ran, true)
   assert.equal(result.archived, 1)
   assert.equal(result.weekKey, '2026-W45')
@@ -2002,18 +2779,24 @@ await checkAsync('a sweep moves stale done projects into the week record', async
   assert.match(record, /^# Done projects cleared — 2026-W45/)
   assert.match(record, /<!-- dsh-kanban:project id=stale-done -->/)
   assert.match(record, /## Stale done/)
-  assert.ok(record.includes(`- Last edited: ${at(4)}`))
-  assert.ok(record.includes(`- Created: ${at(12)}`))
+  assert.ok(record.includes(`- Last edited: ${hoursAgo(50)}`))
+  assert.ok(record.includes(`- Created: ${hoursAgo(12 * 24)}`))
   assert.match(record, /- \[x\] shipped/)
   assert.match(record, /Plus a \*\*paragraph\*\*\./)
   const state = JSON.parse(readFileSync(stateFile, 'utf8'))
-  assert.equal(state.lastSweepDate, '2026-11-06')
+  assert.equal(state.lastSweepAt, now.toISOString())
   assert.deepEqual(state.archived.map((entry) => entry.id), ['stale-done'])
 })
-await checkAsync('a second run on the same local day is a no-op', async () => {
-  const again = await runDailySweep(boardFile, { now: new Date(2026, 10, 6, 23, 30, 0) })
+await checkAsync('a second run inside the one-hour gap is a no-op', async () => {
+  const again = await runTidySweep(boardFile, { now: new Date(2026, 10, 6, 12, 30, 0) })
   assert.equal(again.ran, false)
   assert.equal(again.archived, 0)
+  assert.equal(markerCount(readFileSync(path.join(kanbanHome, 'archive', '2026-W45.md'), 'utf8')), 1)
+})
+await checkAsync('a run after the gap sweeps again but records nothing twice', async () => {
+  const later = await runTidySweep(boardFile, { now: new Date(2026, 10, 6, 13, 30, 0) })
+  assert.equal(later.ran, true)
+  assert.equal(later.archived, 0)
   assert.equal(markerCount(readFileSync(path.join(kanbanHome, 'archive', '2026-W45.md'), 'utf8')), 1)
 })
 await checkAsync('a later day appends to the same weekly record', async () => {
@@ -2023,7 +2806,7 @@ await checkAsync('a later day appends to the same weekly record', async () => {
     { id: 'fresh-done', title: 'Fresh done', notes: 'recent', status: 'done', group: 'work', createdAt: at(2), updatedAt: at(1) },
     { id: 'stale-two', title: 'Second stale', notes: 'second', status: 'done', group: 'work', createdAt: at(8), updatedAt: at(4) },
   ])
-  const result = await runDailySweep(boardFile, { now })
+  const result = await runTidySweep(boardFile, { now })
   assert.equal(result.ran, true)
   assert.equal(result.archived, 1)
   assert.equal(result.weekKey, '2026-W45')
@@ -2039,7 +2822,7 @@ await checkAsync('an already-recorded project is still cleared and never duplica
     { id: 'fresh-done', title: 'Fresh done', notes: 'recent', status: 'done', group: 'work', createdAt: at(2), updatedAt: at(1) },
     { id: 'stale-done', title: 'Stale done', notes: '## Result\n\n- [x] shipped', status: 'done', group: 'work', createdAt: at(14), updatedAt: at(6) },
   ])
-  const result = await runDailySweep(boardFile, { now })
+  const result = await runTidySweep(boardFile, { now })
   assert.equal(result.archived, 0)
   assert.equal(readBoardFixture().projects.some((project) => project.id === 'stale-done'), false)
   assert.equal(markerCount(readFileSync(path.join(kanbanHome, 'archive', '2026-W45.md'), 'utf8')), 2)
@@ -2058,13 +2841,13 @@ await checkAsync('an open page cannot write an archived project back', async () 
   assert.deepEqual(result.board.projects.map((project) => project.id), ['fresh-done'])
   assert.equal(readBoardFixture().projects.some((project) => project.id === 'stale-done'), false)
 })
-await checkAsync('opening the board catches up on a missed tidy-up day', async () => {
+await checkAsync('opening the board catches up on a missed sweep', async () => {
   const now = new Date()
   const at = (days) => isoAt(new Date(now.getTime() - days * DAY))
-  // Pretend the host slept through the days: the day gate is stale, and a
-  // project went done long enough ago to be cleared.
+  // Pretend the host slept through the window: the run timestamp is stale, and
+  // a project went done long enough ago to be cleared.
   const state = JSON.parse(readFileSync(stateFile, 'utf8'))
-  state.lastSweepDate = '2000-01-01'
+  state.lastSweepAt = '2000-01-01T00:00:00.000Z'
   writeFileSync(stateFile, JSON.stringify(state), 'utf8')
   writeBoardFixture([
     { id: 'missed-done', title: 'Missed done', notes: 'missed record', status: 'done', group: 'work', createdAt: at(9), updatedAt: at(5) },
@@ -2083,7 +2866,7 @@ await checkAsync('opening the board catches up on a missed tidy-up day', async (
     .map((name) => readFileSync(path.join(archiveDir, name), 'utf8'))
     .join('\n')
   assert.match(records, /<!-- dsh-kanban:project id=missed-done -->/)
-  assert.notEqual(JSON.parse(readFileSync(stateFile, 'utf8')).lastSweepDate, '2000-01-01')
+  assert.notEqual(JSON.parse(readFileSync(stateFile, 'utf8')).lastSweepAt, '2000-01-01T00:00:00.000Z')
 })
 
 // ---------------------------------------------------------------------------
@@ -2096,6 +2879,65 @@ rmSync(weeklyWorkspace, { recursive: true, force: true })
 mkdirSync(path.join(weeklyWorkspace, 'weekly'), { recursive: true })
 writeFileSync(path.join(weeklyWorkspace, 'weekly', '2026-W45.md'), '# placeholder\n', 'utf8')
 writeFileSync(path.join(weeklyWorkspace, 'weekly', '2026-W46.md'), '# placeholder\n', 'utf8')
+check('the snapshot parser keeps the work behind the counts', () => {
+  const markdown = [
+    '# Weekly kanban snapshot — 2026-W48 (2026-11-23 → 2026-11-29)',
+    '',
+    'Generated 2026-11-30 08:01 Asia/Shanghai.',
+    '',
+    '## At a glance',
+    '- **Board:** 9 projects — 1 idea · 2 active · 4 paused · 2 done',
+    '- **Touched this week:** 5 projects',
+    '- **Finished this week:** 3',
+    '',
+    '## Finished',
+    '- **权重问题fix** — last edited 2026-11-27; [x] 待合入',
+    '',
+    '## In progress',
+    '- **RP4 W8A8C8量化** — Work; last edited 2026-11-28; [x] INT8 index 量化验证通过; [ ] sglang PR合入; pr: sglang#53662, sgl-kernel-npu#1054, #1109',
+    '- **GLM5.1 用例看护** — Work; last edited 2026-11-16; [ ] 重跑 128K 用例',
+    '',
+    '## Ideas & paused',
+    '- **KDA** — paused; last edited 2026-11-13',
+    '- **Prefill MTP问题** — idea; last edited 2026-11-13',
+    '',
+    '## Week over week',
+    'Compared with 2026-W47 this was a quiet closing week:',
+    'no new projects arrived.',
+    '',
+    '## Looking ahead',
+    '- **RP4 W8A8C8量化:** only sglang PR合入 remains — push it through review.',
+    '- **权重问题fix:** confirm the PR merged.',
+    '',
+  ].join('\n')
+  const parsed = weeklyHost.parseSnapshot(markdown)
+  assert.equal(parsed.week, '2026-W48')
+  assert.equal(parsed.inProgress.length, 2)
+  assert.deepEqual(
+    parsed.inProgress[0].tasks.map((task) => [task.done, task.text]),
+    [
+      [true, 'INT8 index 量化验证通过'],
+      [false, 'sglang PR合入'],
+    ],
+  )
+  assert.deepEqual(parsed.inProgress[0].refs, ['sglang#53662', 'sgl-kernel-npu#1054', '#1109'])
+  assert.equal(parsed.inProgress[0].group, 'Work')
+  assert.equal(parsed.inProgress[1].tasks.length, 1)
+  assert.deepEqual(
+    parsed.inProgress.map((entry) => entry.title),
+    ['RP4 W8A8C8量化', 'GLM5.1 用例看护'],
+  )
+  // The prose sections are no longer part of the payload.
+  assert.equal(parsed.weekOverWeek, undefined)
+  assert.equal(parsed.lookingAhead, undefined)
+})
+check('a snapshot without the extra sections stays readable', () => {
+  const parsed = weeklyHost.parseSnapshot(
+    '# Weekly kanban snapshot — 2026-W45 (2026-11-02 → 2026-11-08)\n\n## At a glance\n- **Board:** 4 projects — 0 idea · 2 active · 1 paused · 1 done\n',
+  )
+  assert.equal(parsed.inProgress.length, 0)
+  assert.equal(parsed.weekOverWeek, undefined)
+})
 const revealCalls = []
 const fakeRevealRun = (command, args, callback) => {
   revealCalls.push({ command, args })

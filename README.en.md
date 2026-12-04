@@ -1,7 +1,8 @@
 # dsh-plugin-kanban
 
 A project kanban board for the DeepSeek Harness sidebar: markdown project tiles in grouped
-columns that fit the window, with checklists and foldable headings.
+columns that fit the window; each tile carries a whisper of its status colour in the background
+and in its shadow, with checklists you edit in place and foldable headings.
 
 [简体中文](README.md) | **English**
 
@@ -16,7 +17,7 @@ This README is the deploy guide. The plugin has no runtime dependencies and no b
 - Node.js 20.11+ only for running the tests (`import.meta.dirname`); DSH provides React
   at runtime
 - Optional: the [GitHub CLI](https://cli.github.com/) (`gh`) for the weekly code
-  heatmap; everything else works without it
+  activity band; everything else works without it
 
 ## Install
 
@@ -56,8 +57,32 @@ persisted on the next host restart.
 3. Header has **Groups** (rename/add/remove groups) and status filters.
 4. The board is saved to `$DSH_HOME/kanban/board.json` (`~/.dsh/kanban/board.json` by
    default). Back up that file before upgrading if the board matters.
-5. Finished projects that sit in **done** for 3 days without an edit move to a
-   weekly markdown record under `$DSH_HOME/kanban/archive/` (see below).
+5. Finished projects that sit in **done** for 48 hours (two days) without an
+   edit move to a weekly markdown record under `$DSH_HOME/kanban/archive/` (see
+   below).
+
+## Editing tasks
+
+Checklists on a tile are editable where they are — no need to open the markdown editor first:
+
+- **Click a task's text** to edit it in place; the caret lands where you clicked (a row with
+  inline markdown opens with the caret at the end). The row being edited only deepens its
+  background — no border, no focus ring, and the text does not move.
+- **Enter** saves and adds the next task, then keeps typing — type a whole list in one go.
+- **Shift+Enter / Ctrl+Enter** only save; **Esc** discards this edit (an untouched empty row goes with it);
+  clicking elsewhere also saves.
+- **Tab / Shift+Tab** nest the row as a sub-task or lift it back a level; its sub-tasks move with it.
+- **Alt+↑ / ↓** swaps it with the row above or below.
+- **Drag a row**: grab the row itself — there is no handle and no extra indent. Drop on the upper or
+  lower third of another row to place it before or after; drop on the middle to nest it as that
+  row's **sub-task**. The dropped row adopts the target's indentation level.
+- Checkboxes behave as before: one click completes a task. Every change saves through the same
+  debounced write (about 0.4 s) to `board.json`.
+
+A tile with **no notes** shows **＋ Add task**: one click starts a checklist there and puts the
+caret in the first row. Tiles that already have content do not show that row — new tasks come from
+pressing **Enter** at the end (or after any row). The editor's **Preview** tab supports the same
+editing.
 
 ## Example data
 
@@ -73,24 +98,26 @@ cp ~/.dsh/kanban/board.json ~/.dsh/kanban/board.json.bak   # back up first
 cp examples/board.en.json ~/.dsh/kanban/board.json
 ```
 
-Reopen the board to see it. A **done** project older than three days is moved to the
-weekly archive by the tidy-up — that is expected.
+Reopen the board to see it. A **done** project older than 48 hours is moved to
+the weekly archive by the tidy-up — that is expected.
 
 ## Automatic tidy-up
 
-While the Host half runs, the board tidies itself once per local day:
+While the Host half runs, the board checks finished projects periodically and
+tidies itself about once an hour:
 
-- A project that stays in **done** for 3 days without an edit (measured from its
-  `updatedAt`) is cleared from the board and appended to the current week's
-  record.
+- A project that stays in **done** for 48 hours (two days) without an edit
+  (measured from its `updatedAt`) is cleared from the board and appended to the
+  current week's record.
 - Records are markdown files in `$DSH_HOME/kanban/archive/`, one per ISO week
   (`2026-W45.md`). Each entry carries the title, the last edit time, creation
   time, group, archive time and the full notes, so the file is a weekly log of
   finished work. Entries are append-only: a retried sweep never records the same
   project twice.
 - The check runs when the Host starts, every 30 minutes, and whenever the board
-  is opened. It runs at most once per local day; a day missed while DeepSeek
-  Harness was closed is caught up on the next start.
+  is opened; two sweeps are at least an hour apart, so a project is cleared
+  around the 48-hour mark. A check missed while DeepSeek Harness was closed is
+  caught up on the next start.
 - `$DSH_HOME/kanban/automation.json` remembers the last run and the archived
   project ids. The ids act as tombstones, so a browser that still holds the old
   board cannot write a cleared project back on its next save.
@@ -101,39 +128,60 @@ While the Host half runs, the board tidies itself once per local day:
 
 ## Weekly page
 
-The plugin also adds a **Weekly** panel next to **Kanban** in the sidebar. It reads the
-`weekly/YYYY-Www.md` snapshots of this workspace, shows the newest week (one summary
-line, the finished projects and a small activity chart), and moves between weeks with
-the **‹ / ›** buttons in its header. The **Open location** button reveals the selected
-week's snapshot in the OS file manager (the host does it through
-`/dsh-kanban/api/reveal`; the plugin never reads or rewrites the file). The same host
-half serves the page at `/dsh-kanban/api/weekly`, and it never writes a file.
+The plugin also adds a **Weekly** panel next to **Kanban** in the sidebar. It lays the
+weeks out as one timeline: **the newest page is the week in progress, read live**, and
+**‹ / ›** page back through the archived `weekly/YYYY-Www.md` snapshots.
 
-### Code heatmap
+The live page does not read a snapshot; it reads the board and this week's archive:
 
-The page also has a **community contribution calendar**, scoped to the **public open
-source communities** you work in rather than your whole GitHub profile. It follows the
-page's own design language (flat, hairline separators, one accent colour) instead of
-GitHub's green grid:
+- **Current status**: the board as it stands, drawn as one donut in the board's own status
+  colours (idea / active / paused / done), with the project total in the middle;
+- **This week's changes**: the projects themselves — which ones closed, which ones
+  arrived; there is no table of numbers against last week any more;
+- **In progress**: every active project, open checks first, and a "N days quiet" tag
+  after a week without an edit;
+- **Code**: this week's seven days, with the days still to come dimmed.
 
-- **A month calendar**: 7 columns (Mon–Sun) × the weeks the month touches. Tiles show
-  only the date and the colour shows how active the day was; hover to read the exact
-  count. The selected week gets a soft background, and adjacent-month days are dimmed.
-- **No grand total in the rail**: it is a three-column table (label left, numbers
-  right-aligned) for **commits / PRs / reviews**. **This month** is the summary at the
-  largest size, **public communities** list the same three numbers per repository, and
-  **this week** is emphasised in the accent colour — the column headers appear once and
-  the numbers line up in columns.
-- The range is **the month of the selected week plus one week on each side** (for
-  2026-11 that is 10-19 → 12-13), so the calendar's edge days still have data.
-- A repository counts as a community when you opened a PR, opened an issue or reviewed
-  code there in the window **and** it is public, not a fork and not your own. You can
-  also pin the list. Commits only count for repositories that already qualified, so
-  pushes to mirrors or private clones never leak into the numbers.
+An archived week's page carries the snapshot's review:
 
-The host half (`lib/github.js`) gets the data from the local `gh` CLI (GraphQL search
-for PRs/issues/reviews and per-repository default-branch commit history) — the plugin
-never reads or stores a token.
+- **Current status**: the board as it stood when the snapshot was written, same donut;
+- **This week's changes**: the projects that closed that week by name; snapshots only
+  record the count of new projects, so an archived page shows that row as a number;
+- **In progress**: the projects the snapshot still carries, same open-first order and
+  "N days quiet" tag;
+- **Code**: that week's code activity (see below).
+
+The folder button reveals the selected snapshot in the OS file manager (the host does it
+through `/dsh-kanban/api/reveal`; the plugin never reads or rewrites the file). Snapshots
+are served at `/dsh-kanban/api/weekly` and the live week is computed at
+`/dsh-kanban/api/this-week`; neither route writes a file.
+
+### Code activity
+
+The foot of the page keeps one quiet band of code information, scoped to the **public
+open source communities** you work in rather than your whole GitHub profile:
+
+- **The selected week's seven days** as activity tiles (the live page shows this week,
+  with the days still to come dimmed): one per day, deeper colour for a busier day,
+  hover to read the exact count;
+- **a four-week comparison** for that week (**commits / PRs / reviews**): one group per
+  metric with a bar for this week and one for each of the three weeks before it, the
+  colour stepping from strong to pale with age, the count printed above each bar and the
+  week's name on hover;
+- the **public communities** on the right as one row per repository: the name, a bar
+  stacked with commits / PRs / reviews and scaled to the busiest repository, and the
+  three numbers.
+
+The four weeks roll with the selected week (on the live page: this week plus the three
+before it), so the host fetches three weeks of history before the month. A repository
+counts as a community when you opened a PR, opened an issue or reviewed code there in the
+**selected week** **and** it is public, not a fork and not your own. You can also pin the
+list. Commits only count for repositories that already qualified, so pushes to mirrors or
+private clones never leak into the numbers.
+
+The host half (`lib/github.js`) gets the data from the local `gh` CLI (GraphQL search for
+PRs/issues/reviews and per-repository default-branch commit history) — the plugin never
+reads or stores a token.
 
 To use it:
 
@@ -150,7 +198,7 @@ row (in the profile's `cordis.patch.yml`):
 - id: dsh-kanban
   name: dsh-plugin-kanban
   config:
-    github: false                                              # turn the heatmap off
+    github: false                                              # turn the code band off
     githubPath: C:\Program Files\GitHub CLI\gh.exe             # when gh is not on PATH
     githubCacheSeconds: 300                                    # cache lifetime
     # An explicit list is authoritative (no auto-discovery).
@@ -193,12 +241,17 @@ title, one row per PR, showing:
 - **unresolved review threads** and the review verdict (approved / changes
   requested).
 
-Status comes from the local `gh` CLI (same requirement as the heatmap: install
+Status comes from the local `gh` CLI (same requirement as the code band: install
 `gh` and run `gh auth login`; the plugin never reads or stores a token). The
 board refreshes linked PRs **every 2 hours** while it is open, and whenever a
-tile's **refresh button** is clicked (which bypasses the host's short cache). Up
-to 8 PRs per project and 60 per board are tracked. The route
-`/dsh-kanban/api/prs` is read-only; optional config on the plugin row:
+tile's **refresh button** is clicked (which bypasses the host's short cache).
+
+Statuses are also cached on disk in `$DSH_HOME/kanban/cache/prs.json`: the board
+paints that cache immediately, refreshes stale PRs behind the page (the refresh
+icon spins, then the numbers update), and keeps the last good reading when a
+refresh fails — so loading the board no longer waits for `gh`. Up to 8 PRs per
+project and 60 per board are tracked. The route `/dsh-kanban/api/prs` is
+read-only; optional config on the plugin row:
 
 ```yaml
 - id: dsh-kanban
@@ -248,10 +301,11 @@ The board file is kept. Delete `~/.dsh/kanban/board.json` to reset the board.
 
 ```bash
 npm install --ignore-scripts
-node test/smoke.mjs            # unit, component and live-route tests
-node test/layout-harness.mjs   # writes .tmp/harness-{short,tall}.html
-node test/editor-harness.mjs   # writes .tmp/editor.html (editor typography)
-node tools/board-screenshot.mjs # rewrites docs/board.{zh,en}.png (needs local Chrome/Edge)
+node test/smoke.mjs                 # unit, component and live-route tests
+node test/layout-harness.mjs        # writes .tmp/harness-{short,tall}.html
+node test/editor-harness.mjs        # writes .tmp/editor.html (editor typography)
+node test/task-editor-browser.mjs   # drives task rows in headless Chrome (needs local Chrome/Edge)
+node tools/board-screenshot.mjs     # rewrites docs/board.{zh,en}.png (needs local Chrome/Edge)
 ```
 
 `lib/client.js` is the browser bundle (loaded through `window.__ModuleLoader__`), and

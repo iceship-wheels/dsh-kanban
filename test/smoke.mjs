@@ -396,6 +396,18 @@ check('prs: spelling, comma separation and duplicates normalize', () => {
   const notes = '<!-- PRS: a/b#1, a/b#01 https://github.com/a/b/pull/2 -->'
   assert.equal(parsePrRefs(notes).join('|'), 'a/b#1|a/b#2')
 })
+check('PR quick-add normalizes canonical refs and GitHub URLs', () => {
+  assert.equal(internals.normalizePrRef(' owner/repo#00123 '), 'owner/repo#123')
+  assert.equal(internals.normalizePrRef('https://github.com/Owner/Repo/pull/456'), 'Owner/Repo#456')
+  assert.equal(internals.normalizePrRef('https://github.com/owner/repo/issues/123'), null)
+  assert.equal(internals.normalizePrRef('owner/repo#123 trailing'), null)
+})
+check('PR quick-add appends one hidden marker and ignores duplicates', () => {
+  assert.equal(internals.appendPrRef('', 'owner/repo#123'), '<!-- pr: owner/repo#123 -->')
+  assert.equal(internals.appendPrRef('- [ ] task', 'owner/repo#123'), '- [ ] task\n<!-- pr: owner/repo#123 -->')
+  const existing = '- [ ] task\n<!-- pr: Owner/Repo#123 -->'
+  assert.equal(internals.appendPrRef(existing, 'owner/repo#123'), existing)
+})
 check('only pr comments link; other comments and code fences do not', () => {
   assert.equal(parsePrRefs('<!-- todo: a/b#1 -->').length, 0)
   assert.equal(parsePrRefs('plain a/b#1 text').length, 0)
@@ -773,6 +785,20 @@ check('card renders title, status in the footer, markdown and meta', () => {
   assert.doesNotMatch(cardHtml, /dsh-kanban-card-headline/)
   assert.doesNotMatch(cardHtml, /markdownHint/)
 })
+check('card leads with project identity before linked PR status', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectCard, {
+      project,
+      t,
+      onEdit: () => {},
+      onToggleTask: () => {},
+      onDelete: () => {},
+      onCycleStatus: () => {},
+      prs: { refs: ['owner/repo#1'], entries: {}, state: 'ready' },
+    }),
+  )
+  assert.ok(html.indexOf('dsh-kanban-card-title') < html.indexOf('dsh-kanban-prs'))
+})
 const editorHtml = ReactDOMServer.renderToStaticMarkup(
   React.createElement(internals.ProjectEditor, {
     initial: { title: 'Draft', notes: '# Notes\n\n- [ ] item', status: 'idea', group: 'work' },
@@ -782,18 +808,30 @@ const editorHtml = ReactDOMServer.renderToStaticMarkup(
     onCancel: () => {},
   }),
 )
-check('editor is the textarea + Write/Preview form with title, status and group', () => {
-  assert.match(editorHtml, /dsh-kanban-title-input/)
-  assert.match(editorHtml, /dsh-kanban-status-btn[^"]*dsh-kanban-status is-idea/)
-  assert.match(editorHtml, /dsh-kanban-group-chip[^>]*>Work</)
+check('editor starts in the same rendered layout as the card', () => {
+  assert.match(editorHtml, /dsh-kanban-card-head dsh-kanban-editor-head/)
+  assert.match(editorHtml, /dsh-kanban-title-input dsh-kanban-card-title/)
+  assert.match(editorHtml, /dsh-kanban-card-actions dsh-kanban-editor-actions/)
+  assert.match(editorHtml, /dsh-kanban-md/)
+  assert.match(editorHtml, /input type="checkbox"/)
+  assert.doesNotMatch(editorHtml, /dsh-kanban-textarea|role="tablist"|dsh-kanban-preview/)
+  const body = editorHtml.indexOf('dsh-kanban-editor-body')
+  const foot = editorHtml.indexOf('dsh-kanban-card-foot dsh-kanban-editor-foot')
+  assert.ok(body >= 0 && body < foot)
+  const footer = editorHtml.slice(foot)
+  assert.match(footer, /dsh-kanban-status-btn[^"]*dsh-kanban-status is-idea/)
+  assert.match(footer, /dsh-kanban-group-chip[^>]*>Work</)
+  assert.match(footer, /dsh-kanban-editor-hint/)
+})
+check('editor keeps raw Markdown as a secondary action', () => {
+  const headEnd = editorHtml.indexOf('dsh-kanban-editor-body')
+  const head = editorHtml.slice(0, headEnd)
+  assert.match(head, /title="write"/)
+  assert.match(head, /title="save"/)
+  assert.match(head, /title="cancel"/)
   assert.match(editorHtml, /title="cycleStatus"/)
   assert.match(editorHtml, /title="cycleGroup"/)
-  assert.doesNotMatch(editorHtml, /<select/)
-  assert.match(editorHtml, /role="tablist"/)
-  assert.match(editorHtml, /aria-selected="true"[^>]*>write</)
-  assert.match(editorHtml, /dsh-kanban-textarea/)
-  assert.match(editorHtml, /># Notes/)
-  assert.doesNotMatch(editorHtml, /dsh-kanban-block-input|role="toolbar"|dsh-kanban-edit-title/)
+  assert.doesNotMatch(editorHtml, /<select|dsh-kanban-block-input|role="toolbar"|dsh-kanban-edit-title/)
 })
 check('nextInCycle walks statuses and groups and wraps around', () => {
   const items = [{ id: 'idea' }, { id: 'active' }, { id: 'paused' }]
@@ -801,17 +839,17 @@ check('nextInCycle walks statuses and groups and wraps around', () => {
   assert.equal(internals.nextInCycle(items, 'paused').id, 'idea')
   assert.equal(internals.nextInCycle(items, 'unknown').id, 'idea')
 })
-check('editor edits in place: a form tile in the board flow, not a modal', () => {
+check('editor edits in place without a modal or an opening scroll jump', () => {
   assert.match(editorHtml, /class="dsh-kanban-editor"/)
   assert.match(editorHtml, /role="form"/)
   assert.doesNotMatch(editorHtml, /dsh-kanban-editor-backdrop|dsh-kanban-editor-dialog|aria-modal/)
-  assert.match(editorHtml, /dsh-kanban-editor-body/)
-  assert.match(editorHtml, /dsh-kanban-editor-hint/)
+  assert.doesNotMatch(source, /scrollIntoView/)
+  assert.match(source, /titleRef\.current\.focus\(\{ preventScroll: true \}\)/)
+  assert.doesNotMatch(source, /textareaRef\.current\.setSelectionRange\(textareaRef\.current\.value\.length/)
 })
-check('editor text uses comfortable GitHub-like markdown typography', () => {
-  assert.match(source, /\.dsh-kanban-textarea \{[^}]*font-size: 14px;[^}]*line-height: 1\.5;[^}]*\}/)
-  assert.match(source, /\.dsh-kanban-editor-body \.dsh-kanban-textarea \{[^}]*padding: 10px 12px;[^}]*\}/)
-  assert.match(source, /\.dsh-kanban-editor-body \.dsh-kanban-preview \.dsh-kanban-md \{ font-size: 14px; line-height: 1\.5; \}/)
+check('editor source text keeps the card metrics', () => {
+  assert.match(source, /\.dsh-kanban-editor \.dsh-kanban-title-input,\s*\.dsh-kanban-card \.dsh-kanban-title-input \{[^}]*font-size: 15\.5px;[^}]*line-height: 22px;[^}]*\}/)
+  assert.match(source, /\.dsh-kanban-editor-body \.dsh-kanban-textarea \{[^}]*padding: 8px 14px 12px;[^}]*font-size: 13px;[^}]*line-height: 1\.55;[^}]*\}/)
 })
 const mdViewHtml = ReactDOMServer.renderToStaticMarkup(
   React.createElement(internals.MarkdownView, {
@@ -868,9 +906,10 @@ check('only a tile with nothing on it ends with the add-task control', () => {
 })
 check('task editor and drag affordances are styled like the rest of the board', () => {
   assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*width: 100%;[^}]*text-indent: 0;[^}]*\}/)
-  // The field is the text: no border, no focus ring, only a deeper background,
-  // and its padding is offset by the margin so the glyphs do not move.
-  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*margin: 0 0 0 -2px; padding: 0 2px;[^}]*border: 0;[^}]*background: var\(--dsw-alias-interactive-bg-active/)
+  // The whole row carries the editing tint; the field stays transparent, and
+  // its padding is offset by the margin so the glyphs do not move.
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-editing \{[^}]*border-radius: 6px;[^}]*background: var\(--dsw-alias-interactive-bg-hover[^}]*box-shadow: 0 0 0 2px/)
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*margin: 0 0 0 -2px; padding: 0 2px;[^}]*border: 0;[^}]*background: transparent;/)
   assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*outline: none; box-shadow: none;/)
   assert.doesNotMatch(source, /\.dsh-kanban-task-input[^{]*:focus[^{]*\{[^}]*box-shadow/)
   assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-before \{\s*box-shadow: inset 0 2px 0 0/)
@@ -1286,8 +1325,8 @@ check('a comment-only note renders no empty-notes hint once PRs are linked', () 
   )
   assert.doesNotMatch(html, /noNotes/)
   assert.match(html, /dsh-kanban-prs/)
-  // The PR strip is pinned above the title, not below the card foot.
-  assert.ok(html.indexOf('dsh-kanban-prs') < html.indexOf('dsh-kanban-card-title'))
+  // Project identity stays primary; linked PR status follows it and leads the foot.
+  assert.ok(html.indexOf('dsh-kanban-card-title') < html.indexOf('dsh-kanban-prs'))
   assert.ok(html.indexOf('dsh-kanban-prs') < html.indexOf('dsh-kanban-card-foot'))
 })
 check('the editor offers a Link PR button with the marker hint', () => {
@@ -1457,7 +1496,8 @@ const weeklyFixture = {
     end: '2026-11-29',
     generated: '2026-11-30 08:01 Asia/Shanghai',
     board: { total: 9, idea: 1, active: 2, paused: 4, done: 2 },
-    counts: { finished: 3, new: 0, touched: 5 },
+    counts: { finished: 3, new: 1, touched: 5 },
+    newProjects: [{ title: 'Archived new project', date: '2026-11-26', group: 'Work' }],
     finished: [
       { title: '权重问题fix', date: '2026-11-27', group: 'Work' },
       { title: '内转新员工持证', date: '2026-11-28', group: 'Others' },
@@ -1523,7 +1563,7 @@ check('the summary draws the board as a donut and names what finished', () => {
     React.createElement(internals.WeeklySummary, {
       board: weeklyData.board,
       finished: weeklyData.finished.map((entry) => entry.title),
-      newNames: [],
+      newNames: weeklyData.newProjects.map((entry) => entry.title),
       newCount: weeklyData.counts.new,
       t,
     }),
@@ -1540,9 +1580,11 @@ check('the summary draws the board as a donut and names what finished', () => {
   // The week's finished projects are written out by name, not counted.
   assert.match(html, /dsh-weekly-changes-title/)
   assert.match(html, /dsh-weekly-change-chip">权重问题fix</)
-  assert.equal((html.match(/dsh-weekly-change-chip/g) ?? []).length, 3)
-  // The snapshot only counts new projects, so that row has no names to show.
-  assert.match(html, /dsh-weekly-change-empty/)
+  assert.match(html, /dsh-weekly-change-chip">Archived new project</)
+  assert.equal((html.match(/dsh-weekly-change-chip/g) ?? []).length, 4)
+  assert.match(source, /\.dsh-weekly-change-chip\s*\{[^}]*white-space:\s*normal;/s)
+  assert.match(source, /\.dsh-weekly-change-chip\s*\{[^}]*overflow-wrap:\s*anywhere;/s)
+  assert.doesNotMatch(source, /\.dsh-weekly-change-chip\s*\{[^}]*text-overflow:\s*ellipsis;/s)
 })
 check('in-progress projects lead with their open checks', () => {
   const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyInProgress, { data: weeklyData, t }))
@@ -1557,6 +1599,10 @@ check('in-progress projects lead with their open checks', () => {
   // GLM5.1 has been quiet for 13 days: the tag makes the stale project visible.
   assert.equal(internals.weeklyAgeDays(weeklyData.end, '2026-11-16'), 13)
   assert.match(html, /dsh-weekly-stale/)
+})
+check('in-progress heading exposes its project count', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyInProgress, { data: weeklyData, t }))
+  assert.match(html, /dsh-weekly-section-note">2</)
 })
 check('the page no longer renders the plan or the prose review', () => {
   const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPage, { t }))
@@ -1753,6 +1799,10 @@ check('the live page steps back into the newest snapshot', () => {
     React.createElement(internals.ThisWeekPage, { t, onPrevious: () => {} }),
   )
   assert.match(html, /aria-label="previousWeek"/)
+})
+check('the live page keeps the next-week arrow as a disabled placeholder', () => {
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.ThisWeekPage, { t }))
+  assert.match(html, /<button[^>]*disabled=""[^>]*aria-label="nextWeek"/)
 })
 check('the newest snapshot steps forward into the live week', () => {
   const live = ReactDOMServer.renderToStaticMarkup(
@@ -2930,6 +2980,37 @@ check('the snapshot parser keeps the work behind the counts', () => {
   // The prose sections are no longer part of the payload.
   assert.equal(parsed.weekOverWeek, undefined)
   assert.equal(parsed.lookingAhead, undefined)
+  assert.deepEqual(parsed.ideasPaused.map((entry) => entry.title), ['KDA', 'Prefill MTP问题'])
+})
+check('adjacent snapshots recover every new project name', () => {
+  const previous = {
+    finished: [],
+    inProgress: [{ title: 'Old active', date: '2026-11-20' }],
+    ideasPaused: [{ title: 'Old idea', date: '2026-11-13' }],
+  }
+  const current = {
+    start: '2026-11-30',
+    end: '2026-12-06',
+    counts: { new: 2 },
+    finished: [
+      { title: 'New finished', date: '2026-12-04' },
+      { title: 'Old active', date: '2026-12-01' },
+    ],
+    inProgress: [{ title: 'New active', date: '2026-12-03' }],
+    ideasPaused: [{ title: 'Old idea', date: '2026-12-02' }],
+  }
+  assert.deepEqual(weeklyHost.deriveNewProjects(current, previous).map((entry) => entry.title), ['New finished', 'New active'])
+})
+check('uncertain new-project recovery keeps the count fallback', () => {
+  const current = {
+    start: '2026-11-30',
+    end: '2026-12-06',
+    counts: { new: 2 },
+    finished: [{ title: 'Only one known name', date: '2026-12-04' }],
+    inProgress: [],
+    ideasPaused: [],
+  }
+  assert.deepEqual(weeklyHost.deriveNewProjects(current, { finished: [], inProgress: [], ideasPaused: [] }), [])
 })
 check('a snapshot without the extra sections stays readable', () => {
   const parsed = weeklyHost.parseSnapshot(

@@ -124,7 +124,34 @@ function buildPage() {
     });
   }
 
-  ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+  const boardRoot = ReactDOM.createRoot(document.getElementById("root"));
+  boardRoot.render(React.createElement(App));
+  window.__showKanban = () => {
+    window.__kanbanMount = (window.__kanbanMount || 0) + 1;
+    window.__boardPayload = {
+      version: 2,
+      groups: internals.DEFAULT_GROUPS,
+      projects: [{
+        id: "focus-project",
+        title: "Focus return",
+        notes: "- [ ] one\\n- [x] two",
+        status: "active",
+        group: "work",
+        createdAt: "2026-11-20T00:00:00.000Z",
+        updatedAt: "2026-11-28T09:12:00.000Z",
+      }],
+    };
+    window.fetch = (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/dsh-kanban/api/prs")) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, prs: [], refreshing: false }) });
+      }
+      if (url !== "/dsh-kanban/api/board") throw new Error("unexpected request: " + input);
+      if (init && init.method === "POST") window.__boardPayload = JSON.parse(init.body);
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, board: window.__boardPayload }) });
+    };
+    boardRoot.render(React.createElement(internals.KanbanPage, { key: window.__kanbanMount, clientCtx: {}, t }));
+  };
   window.__ready = true;
 })();
 </script>
@@ -631,6 +658,7 @@ async function run({ htmlPath }) {
             const style = getComputedStyle(field);
             const box = field.getBoundingClientRect();
             const row = field.closest("li.dsh-kanban-task");
+            const rowStyle = getComputedStyle(row);
             return {
               missing: false,
               textLeft: box.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth),
@@ -638,6 +666,9 @@ async function run({ htmlPath }) {
               border: style.borderLeftWidth,
               shadow: style.boxShadow,
               background: style.backgroundColor,
+              rowBackground: rowStyle.backgroundColor,
+              rowRadius: rowStyle.borderTopLeftRadius,
+              rowShadow: rowStyle.boxShadow,
             };
           })()`,
           returnByValue: true,
@@ -659,9 +690,17 @@ async function run({ htmlPath }) {
         detail: `border ${after.border} / shadow ${after.shadow}`,
       })
       results.push({
-        name: 'the field marks the row with a tinted background',
-        ok: after.missing !== true && after.background !== 'rgba(0, 0, 0, 0)' && after.background !== 'transparent',
-        detail: String(after.background),
+        name: 'the whole row carries a quiet editing tint instead of a field-sized grey box',
+        ok:
+          after.missing !== true &&
+          after.rowBackground === 'rgba(15, 23, 42, 0.04)' &&
+          (after.background === 'rgba(0, 0, 0, 0)' || after.background === 'transparent'),
+        detail: `row ${after.rowBackground} / field ${after.background}`,
+      })
+      results.push({
+        name: 'the row tint has a 6px radius and 2px of non-layout breathing room',
+        ok: after.missing !== true && after.rowRadius === '6px' && after.rowShadow.includes('2px'),
+        detail: `${after.rowRadius} / ${after.rowShadow}`,
       })
     }
 
@@ -700,6 +739,293 @@ async function run({ htmlPath }) {
     })
     const dropShot = await client.send('Page.captureScreenshot', { format: 'png', fromSurface: true })
     writeFileSync(path.join(root, '.tmp', 'tasks-drop.png'), Buffer.from(dropShot.data, 'base64'))
+
+    // The full board editor replaces its card, so the original button is
+    // unmounted. Closing must focus the replacement button for that same card.
+    const focusOutcome = await client.send('Runtime.evaluate', {
+      expression: `(async () => {
+        const checks = [];
+        const tick = () => new Promise((resolve) => setTimeout(resolve, 80));
+        const editButton = () => document.querySelector('[data-project-id="focus-project"] button[title="Edit"]');
+        window.__showKanban();
+        await tick();
+        const card = document.querySelector('[data-project-id="focus-project"]');
+        const readRects = [card.querySelector('.dsh-kanban-card-title'), card.querySelector('.dsh-kanban-md'), card.querySelector('.dsh-kanban-card-foot')].map((el) => {
+          const rect = el.getBoundingClientRect();
+          return { left: rect.left, top: rect.top };
+        });
+        const scrollBefore = window.scrollY;
+        let opener = editButton();
+        opener.focus();
+        opener.click();
+        await tick();
+        const editor = document.querySelector('.dsh-kanban-editor');
+        const editRects = [editor.querySelector('.dsh-kanban-card-title'), editor.querySelector('.dsh-kanban-md'), editor.querySelector('.dsh-kanban-card-foot')].map((el) => {
+          const rect = el.getBoundingClientRect();
+          return { left: rect.left, top: rect.top };
+        });
+        checks.push({
+          name: "the editor keeps the title, body and footer anchored",
+          ok: readRects.every((rect, index) => Math.abs(rect.left - editRects[index].left) < 1 && Math.abs(rect.top - editRects[index].top) < 1),
+          detail: JSON.stringify({ readRects, editRects }),
+        });
+        checks.push({ name: "opening the editor focuses the title without scrolling", ok: document.activeElement === editor.querySelector('.dsh-kanban-title-input') && window.scrollY === scrollBefore, detail: document.activeElement && document.activeElement.className });
+        editor.querySelector('button[title="Write"]').click();
+        await tick();
+        checks.push({ name: "raw Markdown is available on demand", ok: editor.querySelector('textarea.dsh-kanban-textarea') !== null && editor.querySelector('.dsh-kanban-md') === null });
+        checks.push({ name: "the source toggle names its return action", ok: editor.querySelector('button[title="Preview"]') !== null, detail: editor.querySelector('.dsh-kanban-editor-actions button').title });
+        editor.querySelector('.dsh-kanban-editor-actions button').click();
+        await tick();
+        checks.push({ name: "the source toggle returns to the rendered body", ok: editor.querySelector('textarea.dsh-kanban-textarea') === null && editor.querySelector('.dsh-kanban-md') !== null });
+        editor.querySelector('.dsh-kanban-link-pr').click();
+        await tick();
+        const prField = editor.querySelector('textarea.dsh-kanban-textarea');
+        checks.push({ name: "Link PR opens source mode and selects the placeholder", ok: prField !== null && prField.value.includes('<!-- pr: owner/repo#123 -->') && prField.value.slice(prField.selectionStart, prField.selectionEnd) === "owner/repo#123", detail: prField && prField.value });
+        document.querySelector('.dsh-kanban-editor button[title="Cancel"]').click();
+        await tick();
+        checks.push({ name: "cancel restores focus to the card's edit button", ok: document.activeElement === editButton(), detail: document.activeElement && document.activeElement.outerHTML.slice(0, 180) });
+        opener = editButton();
+        opener.focus();
+        opener.click();
+        await tick();
+        document.querySelector('.dsh-kanban-editor button[title="Save"]').click();
+        await tick();
+        checks.push({ name: "save restores focus to the card's edit button", ok: document.activeElement === editButton(), detail: document.activeElement && document.activeElement.outerHTML.slice(0, 180) });
+        for (const scenario of [
+          { name: "Ctrl+Enter saves and restores focus", key: "Enter", closes: true },
+          { name: "Ctrl+S saves and restores focus", key: "s", closes: true },
+          { name: "Escape cancels and restores focus", key: "Escape", closes: true },
+        ]) {
+          opener = editButton();
+          opener.focus();
+          opener.click();
+          await tick();
+          document.querySelector('.dsh-kanban-title-input').dispatchEvent(new KeyboardEvent("keydown", { key: scenario.key, ctrlKey: scenario.key !== "Escape", bubbles: true, cancelable: true }));
+          await tick();
+          checks.push({ name: scenario.name, ok: document.querySelector('.dsh-kanban-editor') === null && document.activeElement === editButton(), detail: document.activeElement && document.activeElement.className });
+        }
+        return checks;
+      })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    if (focusOutcome.exceptionDetails !== undefined) {
+      throw new Error(`focus scenario threw: ${focusOutcome.exceptionDetails.exception?.description ?? focusOutcome.exceptionDetails.text}`)
+    }
+    results.push(...(focusOutcome.result?.value ?? []))
+
+    const quickEditOutcome = await client.send('Runtime.evaluate', {
+      expression: `(async () => {
+        const checks = [];
+        const tick = () => new Promise((resolve) => setTimeout(resolve, 100));
+        const persist = () => new Promise((resolve) => setTimeout(resolve, 550));
+        const setValue = (element, value) => {
+          Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(element, value);
+          element.dispatchEvent(new Event("input", { bubbles: true }));
+        };
+        const press = (element, key) => element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+        window.__showKanban();
+        await tick();
+        const card = document.querySelector('[data-project-id="focus-project"]');
+        const title = card.querySelector('.dsh-kanban-card-title');
+        checks.push({ name: "the normal card exposes its title as an inline input", ok: title !== null && title.tagName === "INPUT", detail: title && title.tagName });
+        if (title !== null && title.tagName === "INPUT") {
+          title.focus();
+          setValue(title, "Focus return quick edit");
+          press(title, "Enter");
+          await persist();
+          checks.push({
+            name: "editing the normal title saves through the board and Enter leaves the field",
+            ok: window.__boardPayload.projects[0].title === "Focus return quick edit" && document.activeElement !== title && document.querySelector('.dsh-kanban-editor') === null,
+            detail: window.__boardPayload.projects[0].title,
+          });
+        }
+        const prButton = card.querySelector('button[title="Link PR"]');
+        checks.push({ name: "the normal card has an add-PR action", ok: prButton !== null, detail: prButton === null ? "missing" : prButton.outerHTML.slice(0, 120) });
+        if (prButton === null) return checks;
+        const scrollBeforePr = window.scrollY;
+        prButton.click();
+        await tick();
+        let popup = card.querySelector('.dsh-kanban-pr-popover');
+        let input = popup === null ? null : popup.querySelector('input');
+        checks.push({
+          name: "add PR opens a focused popover inside the same card",
+          ok: popup !== null && popup.getAttribute("role") === "dialog" && document.activeElement === input && document.querySelector('.dsh-kanban-editor') === null,
+          detail: popup === null ? "missing" : popup.outerHTML.slice(0, 180),
+        });
+        if (input === null) return checks;
+        const popupRect = popup.getBoundingClientRect();
+        const popupCenterHit = document.elementFromPoint(popupRect.left + popupRect.width / 2, popupRect.top + popupRect.height / 2);
+        checks.push({
+          name: "the PR popover stays visible without clipping or scrolling",
+          ok: getComputedStyle(card).overflow === "visible" && popupRect.left >= 0 && popupRect.right <= window.innerWidth && popupRect.bottom <= window.innerHeight && popup.contains(popupCenterHit) && window.scrollY === scrollBeforePr,
+          detail: JSON.stringify({ overflow: getComputedStyle(card).overflow, left: popupRect.left, right: popupRect.right, bottom: popupRect.bottom, scrollY: window.scrollY }),
+        });
+        const notesBefore = window.__boardPayload.projects[0].notes;
+        setValue(input, "not-a-pr");
+        press(input, "Enter");
+        await tick();
+        checks.push({
+          name: "invalid PR input stays in the popover with an inline error",
+          ok: card.querySelector('.dsh-kanban-pr-popover [role="alert"]') !== null && window.__boardPayload.projects[0].notes === notesBefore,
+          detail: card.querySelector('.dsh-kanban-pr-popover') && card.querySelector('.dsh-kanban-pr-popover').textContent,
+        });
+        input = card.querySelector('.dsh-kanban-pr-popover input');
+        setValue(input, "https://github.com/owner/repo/pull/123");
+        press(input, "Enter");
+        await persist();
+        checks.push({
+          name: "Enter adds a canonical PR marker and shows the existing PR strip",
+          ok: window.__boardPayload.projects[0].notes.includes('<!-- pr: owner/repo#123 -->') && card.querySelector('.dsh-kanban-pr-popover') === null && card.querySelector('.dsh-kanban-prs') !== null,
+          detail: window.__boardPayload.projects[0].notes,
+        });
+        checks.push({ name: "successful PR entry returns focus to its opener", ok: document.activeElement === prButton, detail: document.activeElement && document.activeElement.title });
+        prButton.click();
+        await tick();
+        press(card.querySelector('.dsh-kanban-pr-popover input'), "Escape");
+        await tick();
+        checks.push({ name: "Escape closes the PR popover and restores focus", ok: card.querySelector('.dsh-kanban-pr-popover') === null && document.activeElement === prButton, detail: document.activeElement && document.activeElement.title });
+        prButton.click();
+        await tick();
+        document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        await tick();
+        checks.push({ name: "clicking outside closes the local PR popover", ok: card.querySelector('.dsh-kanban-pr-popover') === null, detail: card.querySelector('.dsh-kanban-pr-popover') === null ? "closed" : "still open" });
+        prButton.click();
+        await tick();
+        return checks;
+      })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    if (quickEditOutcome.exceptionDetails !== undefined) {
+      throw new Error(`quick-edit scenario threw: ${quickEditOutcome.exceptionDetails.exception?.description ?? quickEditOutcome.exceptionDetails.text}`)
+    }
+    results.push(...(quickEditOutcome.result?.value ?? []))
+    const prShot = await client.send('Page.captureScreenshot', { format: 'png', fromSurface: true })
+    writeFileSync(path.join(root, '.tmp', 'pr-popover.png'), Buffer.from(prShot.data, 'base64'))
+
+    const undoOutcome = await client.send('Runtime.evaluate', {
+      expression: `(async () => {
+        const checks = [];
+        const tick = () => new Promise((resolve) => setTimeout(resolve, 80));
+        const editButton = () => document.querySelector('[data-project-id="focus-project"] button[title="Edit"]');
+        const setValue = (element, value) => {
+          const prototype = element.tagName === "INPUT" ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+          Object.getOwnPropertyDescriptor(prototype, "value").set.call(element, value);
+          element.dispatchEvent(new Event("input", { bubbles: true }));
+        };
+        const press = (element, key, extra) => {
+          element.dispatchEvent(new KeyboardEvent("keydown", Object.assign({ key, bubbles: true, cancelable: true }, extra || {})));
+        };
+        const open = async () => {
+          editButton().click();
+          await tick();
+          return document.querySelector('.dsh-kanban-editor');
+        };
+        const cancel = async () => {
+          document.querySelector('.dsh-kanban-editor button[title="Cancel"]').click();
+          await tick();
+        };
+
+        window.__showKanban();
+        await tick();
+        let editor = await open();
+        let field = editor.querySelector('.dsh-kanban-title-input');
+        const scrollBefore = window.scrollY;
+        setValue(field, "Focus return edited");
+        await tick();
+        press(field, "z", { ctrlKey: true });
+        await tick();
+        const titleUndone = field.value === "Focus return";
+        checks.push({ name: "Ctrl+Z undoes a title edit without moving focus or scroll", ok: titleUndone && document.activeElement === field && window.scrollY === scrollBefore, detail: field.value });
+        press(field, "y", { ctrlKey: true });
+        await tick();
+        checks.push({ name: "Ctrl+Y redoes a title edit", ok: titleUndone && field.value === "Focus return edited", detail: field.value });
+        press(field, "z", { ctrlKey: true });
+        await tick();
+        const titleUndoneAgain = field.value === "Focus return";
+        press(field, "z", { ctrlKey: true, shiftKey: true });
+        await tick();
+        checks.push({ name: "Ctrl+Shift+Z also redoes a title edit", ok: titleUndoneAgain && field.value === "Focus return edited", detail: field.value });
+        press(field, "z", { ctrlKey: true });
+        await tick();
+        const titleReadyForBranch = field.value === "Focus return";
+        setValue(field, "A different title");
+        await tick();
+        press(field, "y", { ctrlKey: true });
+        await tick();
+        checks.push({ name: "a new title edit clears the redo branch", ok: titleReadyForBranch && field.value === "A different title", detail: field.value });
+        await cancel();
+
+        editor = await open();
+        editor.querySelector('button[title="Write"]').click();
+        await tick();
+        field = editor.querySelector('textarea.dsh-kanban-textarea');
+        const initialNotes = field.value;
+        const oneAt = initialNotes.indexOf("one");
+        field.focus();
+        field.setSelectionRange(oneAt, oneAt + 3);
+        press(field, "b", { ctrlKey: true });
+        await tick();
+        checks.push({ name: "source formatting changes the draft", ok: field.value.includes("**one**"), detail: field.value });
+        press(field, "z", { ctrlKey: true });
+        await tick();
+        const sourceUndone = field.value === initialNotes;
+        checks.push({ name: "Ctrl+Z undoes source formatting without leaving source mode", ok: sourceUndone && document.activeElement === field && editor.querySelector('textarea.dsh-kanban-textarea') === field, detail: field.value });
+        press(field, "y", { ctrlKey: true });
+        await tick();
+        checks.push({ name: "Ctrl+Y redoes source formatting", ok: sourceUndone && field.value.includes("**one**"), detail: field.value });
+        await cancel();
+
+        editor = await open();
+        field = editor.querySelector('.dsh-kanban-title-input');
+        setValue(field, "Focus return edited");
+        await tick();
+        const taskRow = editor.querySelector('li.dsh-kanban-task span');
+        taskRow.click();
+        await tick();
+        field = editor.querySelector('textarea.dsh-kanban-task-input');
+        setValue(field, "one edited");
+        await tick();
+        press(field, "z", { ctrlKey: true });
+        await tick();
+        field = editor.querySelector('textarea.dsh-kanban-task-input');
+        const taskUndone = field !== null && field.value === "one";
+        checks.push({ name: "Ctrl+Z undoes a rendered task draft in place", ok: taskUndone && document.activeElement === field, detail: field && field.value });
+        press(field, "z", { ctrlKey: true });
+        await tick();
+        const titleUndoneFromTask = editor.querySelector('.dsh-kanban-title-input').value === "Focus return";
+        checks.push({ name: "task and title edits share one undo history", ok: taskUndone && titleUndoneFromTask, detail: editor.querySelector('.dsh-kanban-title-input').value });
+        press(field, "y", { ctrlKey: true });
+        await tick();
+        const titleRedoneFromTask = editor.querySelector('.dsh-kanban-title-input').value === "Focus return edited";
+        checks.push({ name: "redo restores the title before the later task edit", ok: titleUndoneFromTask && titleRedoneFromTask, detail: editor.querySelector('.dsh-kanban-title-input').value });
+        press(field, "y", { ctrlKey: true });
+        await tick();
+        field = editor.querySelector('textarea.dsh-kanban-task-input');
+        checks.push({ name: "redo restores the rendered task draft in place", ok: taskUndone && titleRedoneFromTask && field !== null && field.value === "one edited" && document.activeElement === field, detail: field && field.value });
+        press(field, "Escape");
+        await tick();
+        checks.push({ name: "Escape still discards a rendered task draft after undo and redo", ok: editor.querySelector('li.dsh-kanban-task span').textContent === "one", detail: editor.querySelector('li.dsh-kanban-task span').textContent });
+        await cancel();
+        return checks;
+      })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    })
+    if (undoOutcome.exceptionDetails !== undefined) {
+      throw new Error(`undo scenario threw: ${undoOutcome.exceptionDetails.exception?.description ?? undoOutcome.exceptionDetails.text}`)
+    }
+    results.push(...(undoOutcome.result?.value ?? []))
+    await client.send('Runtime.evaluate', {
+      expression: `(async () => {
+        document.querySelector('[data-project-id="focus-project"] button[title="Edit"]').click();
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      })()`,
+      awaitPromise: true,
+    })
+    const editorShot = await client.send('Page.captureScreenshot', { format: 'png', fromSurface: true })
+    writeFileSync(path.join(root, '.tmp', 'project-editor.png'), Buffer.from(editorShot.data, 'base64'))
     return results
   } finally {
     if (client.ws !== null) await client.send('Browser.close').catch(() => {})

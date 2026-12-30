@@ -73,6 +73,12 @@ check('no @deepseek-ai peerDependencies (version gate)', () => {
   const peers = Object.keys(manifest.peerDependencies ?? {})
   assert.deepEqual(peers.filter((name) => name.startsWith('@deepseek-ai/')), [])
 })
+check('engines.dsh declares compatibility with 0.3.0-rc.4 and 0.4.0-rc.1', () => {
+  const range = manifest.engines?.dsh
+  assert.equal(typeof range, 'string')
+  assert.match(range, /\^0\.3\.0-rc\.4/)
+  assert.match(range, /\^0\.4\.0-rc\.1/)
+})
 const patchText = readFileSync(path.join(root, manifest.dsh.bundle.patch), 'utf8')
 check('patch inserts the plugin row', () => {
   assert.match(patchText, /insert:/)
@@ -220,6 +226,44 @@ check('toggleTask handles bare [] markers canonically', () => {
   const unchecked = internals.toggleTask(checked, 0)
   assert.equal(unchecked, '- before\n- [ ] open\n- [] second')
   assert.equal(internals.toggleTask(source, 1), '- before\n- [] open\n- [x] second')
+})
+check('a leading ! flags a task and renders a flag, not the marker', () => {
+  const html = internals.renderMarkdown('- [ ] ! flagged item\n- [ ] plain task')
+  assert.match(html, /data-task-index="0"> flagged item <span class="dsh-kanban-task-flag" aria-hidden="true"><svg[^>]*fill="currentColor"/)
+  assert.doesNotMatch(html, /! flagged item/)
+  assert.equal((html.match(/dsh-kanban-task-flag/g) ?? []).length, 1)
+  assert.match(html, /data-task-index="1"> plain task/)
+})
+check('toggleTaskFlag adds and removes the leading ! marker', () => {
+  assert.equal(internals.toggleTaskFlag('- [ ] plain', 0).value, '- [ ] ! plain')
+  assert.equal(internals.toggleTaskFlag('- [ ] ! plain', 0).value, '- [ ] plain')
+  assert.equal(internals.toggleTaskFlag('- [x] ! done', 0).value, '- [x] done')
+  assert.equal(internals.toggleTaskFlag('- [ ] a\n- [ ] b', 1).value, '- [ ] a\n- [ ] ! b')
+})
+check('readFlagMarker consumes a leading ! with or without a space', () => {
+  const spaced = internals.readFlagMarker('! flagged')
+  assert.equal(spaced.flagged, true)
+  assert.equal(spaced.rest, 'flagged')
+  const tight = internals.readFlagMarker('!flagged')
+  assert.equal(tight.flagged, true)
+  assert.equal(tight.rest, 'flagged')
+  const bare = internals.readFlagMarker('!')
+  assert.equal(bare.flagged, true)
+  assert.equal(bare.rest, '')
+  const plain = internals.readFlagMarker('plain ! text')
+  assert.equal(plain.flagged, false)
+  assert.equal(plain.rest, 'plain ! text')
+})
+check('the flag stays out of display content but the source keeps the !', () => {
+  const nodes = internals.parseList('- [x] ! done flagged')
+  assert.equal(nodes[0].flagged, true)
+  assert.equal(nodes[0].checked, true)
+  assert.equal(nodes[0].content, 'done flagged')
+  assert.equal(internals.taskRows('- [x] ! done flagged')[0].text, '! done flagged')
+  assert.equal(internals.setTaskText('- [ ] ! keep', 0, '! keep edited').value, '- [ ] ! keep edited')
+})
+check('a plain list item with a leading ! is not flagged', () => {
+  assert.doesNotMatch(internals.renderMarkdown('- ! not a task'), /dsh-kanban-task-flag/)
 })
 check('fenced code is escaped', () => assert.match(rendered, /<pre><code class="language-js">const x = 1 &lt; 2 &amp;&amp; 3 &gt; 2;<\/code><\/pre>/))
 check('blockquote, table, hr', () => {
@@ -774,14 +818,16 @@ const cardHtml = ReactDOMServer.renderToStaticMarkup(
     onCycleStatus: () => {},
   }),
 )
-check('card renders title, status in the footer, markdown and meta', () => {
+check('card renders title, single status control in the footer, markdown and tooltip meta', () => {
   assert.match(cardHtml, /dsh-kanban-card/)
   assert.match(cardHtml, /Demo project/)
   assert.match(cardHtml, /<h2 class="dsh-kanban-card-title">Demo project<\/h2>/)
+  assert.doesNotMatch(cardHtml, /dsh-kanban-card-dot-btn/)
   assert.match(cardHtml, /<h2 class="dsh-kanban-sec-title">Notes<\/h2>/)
   assert.match(cardHtml, /<strong>markdown<\/strong>/)
   assert.match(cardHtml, /is-active/)
-  assert.match(cardHtml, /class="dsh-kanban-card-foot"><button[^>]*dsh-kanban-status[^>]*>[^<]*<[\s\S]*?updated/)
+  assert.match(cardHtml, /class="dsh-kanban-card-foot"[^>]*title="updated [^"]*"[^>]*><button[^>]*dsh-kanban-status/)
+  assert.doesNotMatch(cardHtml, /dsh-kanban-meta/)
   assert.doesNotMatch(cardHtml, /dsh-kanban-card-headline/)
   assert.doesNotMatch(cardHtml, /markdownHint/)
 })
@@ -808,26 +854,26 @@ const editorHtml = ReactDOMServer.renderToStaticMarkup(
     onCancel: () => {},
   }),
 )
-check('editor starts in the same rendered layout as the card', () => {
+check('editor opens directly on raw Markdown source', () => {
   assert.match(editorHtml, /dsh-kanban-card-head dsh-kanban-editor-head/)
   assert.match(editorHtml, /dsh-kanban-title-input dsh-kanban-card-title/)
   assert.match(editorHtml, /dsh-kanban-card-actions dsh-kanban-editor-actions/)
-  assert.match(editorHtml, /dsh-kanban-md/)
-  assert.match(editorHtml, /input type="checkbox"/)
-  assert.doesNotMatch(editorHtml, /dsh-kanban-textarea|role="tablist"|dsh-kanban-preview/)
+  assert.match(editorHtml, /dsh-kanban-textarea/)
+  assert.doesNotMatch(editorHtml, /dsh-kanban-md|input type="checkbox"|role="tablist"|dsh-kanban-preview/)
   const body = editorHtml.indexOf('dsh-kanban-editor-body')
   const foot = editorHtml.indexOf('dsh-kanban-card-foot dsh-kanban-editor-foot')
   assert.ok(body >= 0 && body < foot)
   const footer = editorHtml.slice(foot)
   assert.match(footer, /dsh-kanban-status-btn[^"]*dsh-kanban-status is-idea/)
   assert.match(footer, /dsh-kanban-group-chip[^>]*>Work</)
-  assert.match(footer, /dsh-kanban-editor-hint/)
+  assert.doesNotMatch(footer, /dsh-kanban-editor-hint/)
 })
-check('editor keeps raw Markdown as a secondary action', () => {
+check('editor keeps save and cancel without a source toggle or duplicate status dot', () => {
   const headEnd = editorHtml.indexOf('dsh-kanban-editor-body')
   const head = editorHtml.slice(0, headEnd)
-  assert.match(head, /title="write"/)
-  assert.match(head, /title="save"/)
+  assert.doesNotMatch(head, /dsh-kanban-card-dot-btn/)
+  assert.doesNotMatch(head, /title="(?:write|preview)"/)
+  assert.match(head, /title="saveShortcut" aria-label="save"/)
   assert.match(head, /title="cancel"/)
   assert.match(editorHtml, /title="cycleStatus"/)
   assert.match(editorHtml, /title="cycleGroup"/)
@@ -848,8 +894,8 @@ check('editor edits in place without a modal or an opening scroll jump', () => {
   assert.doesNotMatch(source, /textareaRef\.current\.setSelectionRange\(textareaRef\.current\.value\.length/)
 })
 check('editor source text keeps the card metrics', () => {
-  assert.match(source, /\.dsh-kanban-editor \.dsh-kanban-title-input,\s*\.dsh-kanban-card \.dsh-kanban-title-input \{[^}]*font-size: 15\.5px;[^}]*line-height: 22px;[^}]*\}/)
-  assert.match(source, /\.dsh-kanban-editor-body \.dsh-kanban-textarea \{[^}]*padding: 8px 14px 12px;[^}]*font-size: 13px;[^}]*line-height: 1\.55;[^}]*\}/)
+  assert.match(source, /\.dsh-kanban-editor \.dsh-kanban-title-input,\s*\.dsh-kanban-card \.dsh-kanban-title-input \{[^}]*font-size: 14\.5px;[^}]*line-height: 20px;[^}]*\}/)
+  assert.match(source, /\.dsh-kanban-editor-body \.dsh-kanban-textarea \{[^}]*padding: 8px 14px 10px;[^}]*font-size: 13px;[^}]*line-height: 1\.55;[^}]*\}/)
 })
 const mdViewHtml = ReactDOMServer.renderToStaticMarkup(
   React.createElement(internals.MarkdownView, {
@@ -888,9 +934,24 @@ const editableViewHtml = ReactDOMServer.renderToStaticMarkup(
 check('a writable notes view makes its task rows draggable and editable', () => {
   assert.match(editableViewHtml, /<li class="dsh-kanban-task" draggable="true">/)
   assert.match(editableViewHtml, /<li class="dsh-kanban-task"[^>]*><input[^>]*\/?><span>alpha<\/span>/)
-  assert.match(editableViewHtml, /<ul class="dsh-kanban-tasks"><li[^>]*><input[^>]*\/?><span>beta<\/span><\/li><\/ul>/)
+  assert.match(editableViewHtml, /<ul class="dsh-kanban-tasks"><li[^>]*><input[^>]*\/?><span>beta<\/span><button[^>]*class="dsh-kanban-task-flag-btn"[^>]*>[\s\S]*?<\/button><\/li><\/ul>/)
   // Nested rows are draggable too, and the row text stays a click target.
   assert.equal((editableViewHtml.match(/draggable="true"/g) ?? []).length, 2)
+})
+const flaggedViewHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.MarkdownView, {
+    text: '- [ ] ! flagged row\n- [ ] plain row',
+    projectKey: 'pflag',
+    onToggleTask: () => {},
+    onChangeNotes: () => {},
+    t: (key) => key,
+  }),
+)
+check('a flagged task renders a trailing filled flag button; unflagged rows render an outline button', () => {
+  assert.match(flaggedViewHtml, /<li class="dsh-kanban-task is-flagged"[^>]*><input[^>]*\/?><span>flagged row<\/span><button[^>]*class="dsh-kanban-task-flag-btn is-flagged"[^>]*aria-pressed="true"[^>]*><svg[^>]*fill="currentColor"/)
+  assert.doesNotMatch(flaggedViewHtml, /! flagged row/)
+  assert.match(flaggedViewHtml, /<input[^>]*\/?><span>plain row<\/span><button[^>]*class="dsh-kanban-task-flag-btn"[^>]*aria-pressed="false"[^>]*><svg[^>]*fill="none"/)
+  assert.equal((flaggedViewHtml.match(/dsh-kanban-task-flag-btn/g) ?? []).length, 2)
 })
 check('only a tile with nothing on it ends with the add-task control', () => {
   const blankViewHtml = ReactDOMServer.renderToStaticMarkup(
@@ -906,6 +967,8 @@ check('only a tile with nothing on it ends with the add-task control', () => {
 })
 check('task editor and drag affordances are styled like the rest of the board', () => {
   assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-input \{[^}]*width: 100%;[^}]*text-indent: 0;[^}]*\}/)
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task > \.dsh-kanban-task-flag-btn \{[^}]*position: absolute;[^}]*right: 0;/)
+  assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-flagged:not\(\.is-done\) > span \{[^}]*text-decoration: underline;[^}]*text-decoration-color: rgba\(217, 93, 43, 0\.65\);/)
   // The whole row carries the editing tint; the field stays transparent, and
   // its padding is offset by the margin so the glyphs do not move.
   assert.match(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-editing \{[^}]*border-radius: 6px;[^}]*background: var\(--dsw-alias-interactive-bg-hover[^}]*box-shadow: 0 0 0 2px/)
@@ -925,26 +988,16 @@ check('task editor and drag affordances are styled like the rest of the board', 
   assert.doesNotMatch(source, /\.dsh-kanban-tasks > li\.dsh-kanban-task\.is-drop-inside \{[^}]*box-shadow/)
   assert.match(source, /\.dsh-kanban-add-task \{[^}]*cursor: pointer;/)
   assert.match(source, /\.dsh-kanban-add-task:hover,\s*\.dsh-kanban-add-task:focus-visible \{[^}]*background: var\(--dsw-alias-interactive-bg-hover/)
-  // Every tile tints its own status colour into the background, very lightly,
-  // and puts the same hue into its drop shadow instead of a coloured left edge.
-  const tintRules = source
-    .split('}')
-    .map((chunk) => chunk.trim())
-    .filter((chunk) => /\.dsh-kanban-card:has\(\.dsh-kanban-status\.is-/.test(chunk) && /background-image: linear-gradient/.test(chunk))
-  assert.equal(tintRules.length, 8) // four statuses, light and dark palettes
-  for (const rule of tintRules) {
-    const alpha = Number(/background-image: linear-gradient\(rgba\(\d+, \d+, \d+, ([\d.]+)\)/.exec(rule)[1])
-    // The dark palette needs a touch more alpha to read at all; both stay faint.
-    const limit = rule.includes('body[data-ds-dark-theme]') ? 0.06 : 0.04
-    assert.ok(alpha <= limit, `${rule.slice(0, 60)} → ${alpha}`)
-    assert.match(rule, /--tile-glow: rgba\(\d+, \d+, \d+, [\d.]+\)/, rule.slice(0, 60))
-  }
-  // The thick status edges are gone; the card shadow is what carries the colour.
+  // Every card and editor shares one flat single-hairline Monitor surface with
+  // no colored left/top accent bars and no nested box borders or gradients.
+  assert.doesNotMatch(source, /--tile-accent/)
+  assert.doesNotMatch(source, /border-top: 2px solid/)
   assert.doesNotMatch(source, /\.dsh-kanban-card:has\([^)]*\) \{ border-left: 3px solid/)
   assert.doesNotMatch(source, /\.dsh-kanban-card:has\([^)]*\) \{ border-left-color:/)
-  assert.match(source, /\.dsh-kanban-card,\n\.dsh-kanban-editor \{[^}]*--tile-glow: transparent;/)
-  assert.match(source, /\.dsh-kanban-card,\n\.dsh-kanban-editor \{[^}]*box-shadow: [^}]*var\(--tile-glow\)/)
-  assert.match(source, /\.dsh-kanban-card:hover \{[^}]*box-shadow: [^}]*var\(--tile-glow\)/)
+  assert.match(source, /\.dsh-kanban-card,\n\.dsh-kanban-editor \{[^}]*border: 1px solid var\(--km-border\);/)
+  assert.match(source, /\.dsh-kanban-card,\n\.dsh-kanban-editor \{[^}]*box-shadow: none;/)
+  assert.match(source, /\.dsh-kanban-prs \{[^}]*border: none;\s*border-top: 1px solid var\(--km-border\);/)
+  assert.doesNotMatch(source, /\.dsh-kanban-pr-skel \{[^}]*linear-gradient/)
 
   // The drag grip and its reserved gutter are gone: rows sit at their old indent
   // and dragging is done on the row itself.
@@ -999,6 +1052,53 @@ check('the en and zh dictionaries carry the same keys', () => {
   const chinese = Object.keys(internals.DICTIONARIES.zh).sort()
   assert.equal(chinese.join(','), english.join(','))
   for (const key of ['addTask', 'addTaskHint', 'taskInputLabel', 'taskEditHint']) assert.ok(english.includes(key), key)
+  const weeklyEn = Object.keys(internals.WEEKLY_DICTIONARIES.en).sort()
+  const weeklyZh = Object.keys(internals.WEEKLY_DICTIONARIES.zh).sort()
+  assert.equal(weeklyZh.join(','), weeklyEn.join(','))
+})
+check('card shows task progress, marks attached context, and keeps dark editor parity', () => {
+  const progressHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectCard, {
+      project: { ...project, notes: '- [x] done\n- [ ] open' },
+      t,
+      onEdit: () => {},
+      onToggleTask: () => {},
+      onDelete: () => {},
+      onCycleStatus: () => {},
+      contextAttached: true,
+    }),
+  )
+  assert.match(progressHtml, /class="dsh-kanban-card is-in-context"/)
+  assert.match(progressHtml, /class="dsh-kanban-task-progress"[^>]*>1\/2</)
+  const noTaskHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectCard, {
+      project: { ...project, notes: 'plain prose' },
+      t,
+      onEdit: () => {},
+      onToggleTask: () => {},
+      onDelete: () => {},
+      onCycleStatus: () => {},
+    }),
+  )
+  assert.doesNotMatch(noTaskHtml, /dsh-kanban-task-progress/)
+  assert.match(source, /body\[data-ds-dark-theme\] \.dsh-kanban-root \{[^}]*--km-surface:/)
+  assert.match(source, /body\[data-ds-dark-theme\] \.dsh-kanban-root \{[^}]*--km-border-strong:/)
+})
+check('groups popover shows counts, reorder buttons, and disables add at the cap', () => {
+  const capped = Array.from({ length: 8 }, (_, index) => ({ id: 'g' + index, title: 'G' + index }))
+  const popoverHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.GroupsPopover, {
+      groups: capped,
+      counts: { g0: 3 },
+      t,
+      onChange: () => {},
+      onClose: () => {},
+    }),
+  )
+  assert.match(popoverHtml, /class="dsh-kanban-popover-count">3</)
+  assert.match(popoverHtml, /aria-label="moveUp"/)
+  assert.match(popoverHtml, /aria-label="moveDown"/)
+  assert.match(popoverHtml, /<button[^>]*disabled=""[^>]*>[\s\S]*?addGroup<\/button>/)
 })
 const groupHtml = ReactDOMServer.renderToStaticMarkup(
   React.createElement(internals.GroupSection, {
@@ -1064,10 +1164,10 @@ check('a new project editor renders inside its group band, ahead of the tiles', 
 const popoverHtml = ReactDOMServer.renderToStaticMarkup(
   React.createElement(internals.GroupsPopover, { groups: internals.DEFAULT_GROUPS, t, onChange: () => {}, onClose: () => {} }),
 )
-check('groups popover edits titles and explains the automatic columns', () => {
+check('groups popover edits titles without non-actionable sublabel text', () => {
   assert.match(popoverHtml, /role="dialog"/)
   assert.match(popoverHtml, /<input/)
-  assert.match(popoverHtml, /groupColumnsAuto/)
+  assert.doesNotMatch(popoverHtml, /groupColumnsAuto/)
   assert.match(popoverHtml, /addGroup/)
   assert.doesNotMatch(popoverHtml, /<select/)
 })
@@ -1081,13 +1181,13 @@ check('task lists are the default inline shape, with the checkbox on the text li
   assert.match(source, /--dsh-kanban-task-column: 23px;/)
   assert.match(
     source,
-    /\.dsh-kanban-md \.dsh-kanban-tasks > li\.dsh-kanban-task \{\s*padding-left: var\(--dsh-kanban-task-column, 23px\);\s*text-indent: calc\(-1 \* var\(--dsh-kanban-task-column, 23px\)\);\s*margin: 2px 0;\s*\}/,
+    /\.dsh-kanban-md \.dsh-kanban-tasks > li\.dsh-kanban-task \{\s*position: relative;\s*padding: 1px 24px 1px var\(--dsh-kanban-task-column, 23px\);\s*text-indent: calc\(-1 \* var\(--dsh-kanban-task-column, 23px\)\);\s*margin: 2px 0;\s*border-radius: 5px;\s*\}/,
   )
   // A sub-list is a block under the task row, so it starts on its own line
   // instead of sharing the parent's line; its rows hang-indent their checkboxes.
   assert.match(source, /\.dsh-kanban-task > ul, [^{]*\.dsh-kanban-task > ol \{[^}]*text-indent: 0;/)
-  // Every task list level keeps its original indent: no grip gutter to reserve.
-  assert.match(source, /\.dsh-kanban-md \.dsh-kanban-tasks \{ padding-left: 2px; \}/)
+  // Task rows align flush with the card's 14px left axis.
+  assert.match(source, /\.dsh-kanban-md \.dsh-kanban-tasks \{ padding-left: 0; \}/)
   // A nested level steps in by 15px instead of a whole 23px checkbox column:
   // the sub-list shifts back by the difference, so narrow tiles stay usable.
   assert.match(source, /--dsh-kanban-task-step: 15px;/)
@@ -1107,19 +1207,108 @@ check('page renders header, filters, groups button and loading state', () => {
   assert.match(pageHtml, /newProject/)
   assert.match(pageHtml, /groups/)
   assert.match(pageHtml, /dsh-kanban-filters/)
-  assert.match(pageHtml, /dsh-kanban-loading/)
+  assert.match(pageHtml, /dsh-kanban-completed-toggle/)
+  assert.match(pageHtml, /aria-label="showCompleted"/)
+  assert.match(pageHtml, /dsh-kanban-skeleton-grid/)
   assert.doesNotMatch(pageHtml, /dsh-kanban-subtitle/)
 })
-check('status filter keeps one status at a time; "all" keeps every status', () => {
+check('status filter keeps one status at a time and All can hide completed projects', () => {
   const projects = [{ status: 'idea' }, { status: 'active' }, { status: 'done' }]
   assert.equal(internals.filterByStatus(projects, 'all').length, 3)
+  assert.equal(internals.filterByStatus(projects, 'all', false).length, 2)
+  assert.equal(internals.filterByStatus(projects, 'all', true).length, 3)
   assert.equal(internals.filterByStatus(projects, 'idea').map((project) => project.status).join(','), 'idea')
   assert.equal(internals.filterByStatus(projects, 'done').length, 1)
+  assert.equal(internals.filterByStatus(projects, 'done', false).length, 1)
   assert.equal(internals.filterByStatus(projects, 'paused').length, 0)
 })
 check('only one filter chip is pressed at a time, with no width shift on press', () => {
   assert.equal((pageHtml.match(/aria-pressed="true"/g) ?? []).length, 1)
   assert.doesNotMatch(source, /\.dsh-kanban-chip\[aria-pressed="true"\] \{[^}]*font-weight/)
+})
+const chatButtonHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.KanbanPage, {
+    clientCtx: { ...fakeCtx, sessions: {} },
+    t,
+    SessionProvider: () => null,
+    renderSlot: () => null,
+  }),
+)
+check('the board header can open the native chat sidebar', () => {
+  assert.match(chatButtonHtml, /aria-controls="dsh-kanban-chat"/)
+  assert.match(chatButtonHtml, /aria-expanded="false"/)
+  assert.match(chatButtonHtml, /dsh-kanban-chat-btn/)
+  assert.doesNotMatch(chatButtonHtml, /<aside class="dsh-kanban-chat"/)
+})
+const attachedCardHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(internals.ProjectCard, {
+    project,
+    t,
+    onEdit: () => {},
+    onToggleTask: () => {},
+    onDelete: () => {},
+    onCycleStatus: () => {},
+    onToggleContext: () => {},
+    contextAttached: true,
+    contextBusy: false,
+  }),
+)
+check('a card exposes its native-context attachment state', () => {
+  assert.match(attachedCardHtml, /dsh-kanban-context-btn/)
+  assert.match(attachedCardHtml, /aria-pressed="true"/)
+  assert.match(attachedCardHtml, /aria-label="chatDetach"/)
+})
+check('the session-scoped host renders the untouched native conversation content', () => {
+  const owner = () => {}
+  let captured = null
+  const result = internals.KanbanChatHost({
+    sessionId: 'session-1',
+    useSession: (select) => select({ blank: true, awaitingFirstTurn: false, running: false, promptAttempted: false, openState: 'open' }),
+    useConversation: (select) => select({ activeTargets: new Set() }),
+    useSessions: (select) => select({ byId: { 'session-1': { blank: true } } }),
+    renderFactorySlot: (name, props, options) => {
+      captured = { name, props, options }
+      return null
+    },
+    onWorkspaceSelected: owner,
+  })
+  assert.equal(result, null)
+  assert.equal(captured.name, 'conversation.content')
+  assert.equal(captured.props.variant, 'embedded')
+  assert.equal(captured.props.phase, 'hero')
+  assert.equal(captured.props.hero, true)
+  assert.equal(captured.props.onWorkspaceSelected, owner)
+  assert.equal(captured.options.slots.views, internals.FixedChatConversationView)
+  const fixedView = internals.FixedChatConversationView({ renderSlot: (name, props) => ({ name, props }) })
+  assert.equal(fixedView.name, 'conversation.session')
+  assert.equal(fixedView.props.view, 'chat')
+})
+await checkAsync('a new Kanban chat explicitly uses Standard mode and can stay in the current Workspace', async () => {
+  const created = []
+  const context = {
+    workspaces: {
+      list: {
+        getSnapshot: () => ({
+          items: [
+            { workspaceId: 'ws-old', updatedAt: '2026-01-01T00:00:00.000Z' },
+            { workspaceId: 'ws-recent', updatedAt: '2026-12-21T00:00:00.000Z' },
+          ],
+        }),
+      },
+    },
+    sessions: {
+      create: async (options) => {
+        created.push(options)
+        return 'sess-' + created.length
+      },
+    },
+  }
+  assert.equal(await internals.createKanbanConversation(context), 'sess-1')
+  assert.equal(await internals.createKanbanConversation(context, 'ws-old'), 'sess-2')
+  assert.deepEqual(JSON.parse(JSON.stringify(created)), [
+    { workspaceId: 'ws-recent', agentPreset: 'standard' },
+    { workspaceId: 'ws-old', agentPreset: 'standard' },
+  ])
 })
 check('normalizeBoard rewrites list indentation to two spaces per level', () => {
   const board = internals.normalizeBoard({
@@ -1235,7 +1424,7 @@ const prStripHtml = ReactDOMServer.renderToStaticMarkup(
     t: prT,
   }),
 )
-check('the strip shows status, ref link, title, branch, diff, CI, age, threads and review', () => {
+check('the strip shows status, ref link, title, branch, diff, age and threads', () => {
   assert.match(prStripHtml, /dsh-kanban-prs/)
   assert.match(prStripHtml, /dsh-kanban-pr-state is-open/)
   assert.match(prStripHtml, /href="https:\/\/github\.com\/sgl-project\/sglang\/pull\/51016"/)
@@ -1244,21 +1433,36 @@ check('the strip shows status, ref link, title, branch, diff, CI, age, threads a
   assert.match(prStripHtml, /href="https:\/\/github\.com\/IceShip423\/sglang\/tree\/feat%2Fw8a8c8"/)
   assert.match(prStripHtml, /\+1\.2k/)
   assert.match(prStripHtml, /−56/)
-  assert.match(prStripHtml, /dsh-kanban-pr-ci is-failure/)
-  // The failed CI names are the hover tooltip.
-  assert.match(prStripHtml, /title="CI failed:\nlint\nunit-test/)
   assert.match(prStripHtml, /3d/)
   assert.match(prStripHtml, /dsh-kanban-pr-comments is-hot/)
-  assert.match(prStripHtml, /dsh-kanban-pr-review is-changes/)
-  assert.match(prStripHtml, /dsh-kanban-prs-refresh/)
-  assert.match(prStripHtml, /2m ago/)
+  assert.match(prStripHtml, /dsh-kanban-prs-refresh[^>]*title="Refresh PR status \(2m ago\)"/)
+  assert.doesNotMatch(prStripHtml, /dsh-kanban-prs-updated/)
+  assert.doesNotMatch(prStripHtml, /dsh-kanban-prs-count/)
+  const zeroCommentsHtml = ReactDOMServer.renderToStaticMarkup(
+    React.createElement(internals.ProjectPrStrip, {
+      refs: [prEntry.ref],
+      entries: { [prEntry.ref.toLowerCase()]: { ...prEntry, unresolved: 0 } },
+      state: 'ready',
+      error: null,
+      fetchedAt: null,
+      busy: false,
+      now: prNow,
+      onRefresh: () => {},
+      t: prT,
+    }),
+  )
+  assert.doesNotMatch(zeroCommentsHtml, /dsh-kanban-pr-comments/)
+  // The diff bar, CI badge and review badge are intentionally not rendered.
+  assert.doesNotMatch(prStripHtml, /dsh-kanban-pr-diffbar/)
+  assert.doesNotMatch(prStripHtml, /dsh-kanban-pr-ci/)
+  assert.doesNotMatch(prStripHtml, /dsh-kanban-pr-review/)
+  // Branch shares the header line with the ref; the title is its own block below,
+  // and the diff/age/threads stats sit in a compact footer after the title.
+  assert.match(prStripHtml, /dsh-kanban-pr-main">[\s\S]*?dsh-kanban-pr-branch/)
+  assert.match(prStripHtml, /<\/div><div class="dsh-kanban-pr-title"/)
+  assert.match(prStripHtml, /dsh-kanban-pr-meta">[\s\S]*?dsh-kanban-pr-diff/)
 })
-check('diff squares split proportionally and keep both sides visible', () => {
-  assert.equal(internals.prDiffSquares(1234, 56).join(','), 'add,add,add,add,del')
-  assert.equal(internals.prDiffSquares(0, 10).join(','), 'del,del,del,del,del')
-  assert.equal(internals.prDiffSquares(10, 0).join(','), 'add,add,add,add,add')
-  assert.equal(internals.prDiffSquares(1, 100).join(','), 'add,del,del,del,del')
-  assert.equal(internals.prDiffSquares(0, 0).join(','), 'none,none,none,none,none')
+check('line counts compact to thousands', () => {
   assert.equal(internals.prFormatCount(999), '999')
   assert.equal(internals.prFormatCount(1234), '1.2k')
   assert.equal(internals.prFormatCount(2000), '2k')
@@ -1367,8 +1571,8 @@ const fakeClientCtx = {
   },
 }
 clientExports.apply(fakeClientCtx)
-check('waits for both sidebar panellists and main pages', () =>
-  assert.deepEqual(injections.sort(), ['main', 'main', 'sidebar.panellist', 'sidebar.panellist']))
+check('waits for the native chat host, both sidebar panellists and main pages', () =>
+  assert.deepEqual(injections.sort(), ['dsh-kanban.chat.host', 'main', 'main', 'sidebar.panellist', 'sidebar.panellist']))
 check('registers one sidebar entry with the kanban id', () => {
   const entry = registrations.find((item) => item.options.name === 'sidebar.panellist')
   assert.ok(entry)
@@ -1577,8 +1781,8 @@ check('the summary draws the board as a donut and names what finished', () => {
   assert.match(html, /dsh-weekly-status-value">4</)
   assert.match(html, /dsh-weekly-donut-total">9</)
   assert.match(html, /role="img"/)
-  // The week's finished projects are written out by name, not counted.
-  assert.match(html, /dsh-weekly-changes-title/)
+  // The week's finished projects are written out by name without an eyebrow label.
+  assert.doesNotMatch(html, /dsh-weekly-changes-title/)
   assert.match(html, /dsh-weekly-change-chip">权重问题fix</)
   assert.match(html, /dsh-weekly-change-chip">Archived new project</)
   assert.equal((html.match(/dsh-weekly-change-chip/g) ?? []).length, 4)
@@ -1603,6 +1807,15 @@ check('in-progress projects lead with their open checks', () => {
 check('in-progress heading exposes its project count', () => {
   const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyInProgress, { data: weeklyData, t }))
   assert.match(html, /dsh-weekly-section-note">2</)
+})
+check('in-progress renders full repo PR refs as links and keeps short refs as spans', () => {
+  const withFullRef = {
+    ...weeklyData,
+    inProgress: [{ ...weeklyData.inProgress[0], refs: ['sgl-project/sglang#53662', 'sglang#53662'] }],
+  }
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyInProgress, { data: withFullRef, t }))
+  assert.match(html, /<a class="dsh-weekly-ref" href="https:\/\/github\.com\/sgl-project\/sglang\/pull\/53662"[^>]*>sgl-project\/sglang#53662<\/a>/)
+  assert.match(html, /<span class="dsh-weekly-ref">sglang#53662<\/span>/)
 })
 check('the page no longer renders the plan or the prose review', () => {
   const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPage, { t }))
@@ -1644,7 +1857,7 @@ check('the code band renders the week strip, totals and communities', () => {
   assert.equal((html.match(/dsh-weekly-comm-row/g) ?? []).length, 2)
   assert.equal((html.match(/dsh-weekly-comm-seg/g) ?? []).length, 6)
   assert.match(html, /dsh-weekly-comm-key is-prs/)
-  assert.match(html, /dsh-weekly-comm-counts">6 \u00b7 2 \u00b7 3</)
+  assert.match(html, /dsh-weekly-comm-counts"><span>6<\/span><span>2<\/span><span>3<\/span></)
   assert.match(html, /sgl-kernel-npu/)
   assert.match(html, /commitsValue|prValue|reviewsValue/)
   assert.match(html, /githubCommunities/)
@@ -1787,6 +2000,7 @@ check('the live page opens on its own title until the board answers', () => {
   assert.match(html, /dsh-weekly-root/)
   assert.match(html, /2026-W\d{2}/)
   assert.match(html, /thisWeekLoading/)
+  assert.match(html, /dsh-weekly-live-badge/)
 })
 check('the weekly panel opens on the live week, not on an archive page', () => {
   const html = ReactDOMServer.renderToStaticMarkup(React.createElement(internals.WeeklyPanel, { t }))
@@ -1825,7 +2039,40 @@ process.env.DSH_HOME = home
 // so the board route assertions stay deterministic.
 process.env.DSH_KANBAN_AUTOMATION = 'off'
 const host = await import(pathToFileURL(path.join(root, manifest.main)).href)
+check('the host injects the web server, native system prompt, and agent registry', () =>
+  assert.deepEqual(Array.from(host.inject), ['webServer', 'systemPrompt', 'agents']))
 let port = 0
+let runtimeContext = null
+const guideSections = []
+const agentCreatedListeners = []
+const fakeAgents = new Map()
+function createGuideAgent(sessionId) {
+  const cleanups = []
+  const agent = {
+    session: { id: sessionId },
+    ctx: {
+      systemPrompt: {
+        section: (definition) => {
+          const record = { sessionId, definition, active: true }
+          guideSections.push(record)
+          return () => { record.active = false }
+        },
+      },
+      effect: (factory) => {
+        const disposer = factory()
+        const cleanup = typeof disposer === 'function' ? disposer : () => {}
+        cleanups.push(cleanup)
+        return cleanup
+      },
+    },
+  }
+  return {
+    agent,
+    dispose() {
+      while (cleanups.length > 0) cleanups.pop()()
+    },
+  }
+}
 const hostCtx = {
   effect: (factory) => {
     const disposer = factory()
@@ -1839,6 +2086,20 @@ const hostCtx = {
       return () => {}
     },
     getOrigin: () => `http://127.0.0.1:${port}`,
+  },
+  systemPrompt: {
+    context: (definition) => {
+      runtimeContext = definition
+      return () => {}
+    },
+  },
+  agents: {
+    get: (sessionId) => fakeAgents.get(sessionId)?.agent,
+    list: () => [...fakeAgents.values()].map((entry) => entry.agent),
+  },
+  on: (event, listener) => {
+    if (event === 'agent/created') agentCreatedListeners.push(listener)
+    return () => {}
   },
 }
 let server = null
@@ -3079,6 +3340,104 @@ check('the weekly snapshot is located inside the configured workspace', async ()
     error: 'not-found',
   })
 })
+await checkAsync('DSH 0.4.0 workspaceRegistry resolves weekly snapshots via environments.mainDirectory', async () => {
+  const v4Root = path.join(root, '.tmp', 'weekly-v4-main')
+  rmSync(v4Root, { recursive: true, force: true })
+  try {
+    mkdirSync(path.join(v4Root, 'weekly'), { recursive: true })
+    writeFileSync(path.join(v4Root, 'weekly', '2026-W50.md'), '# placeholder\n', 'utf8')
+    const registry = {
+      list: () => [{ id: 'ws-v4', defaultEnvironmentId: 'env-v4' }],
+      environments: {
+        mainDirectory: (id) => (id === 'env-v4' ? v4Root : undefined),
+        get: () => undefined,
+      },
+    }
+    const ctx = { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }
+    const located = await weeklyHost.locateWeeklySnapshot(ctx, {}, '2026-W50')
+    assert.deepEqual(located, { ok: true, file: path.join(v4Root, 'weekly', '2026-W50.md') })
+  } finally {
+    rmSync(v4Root, { recursive: true, force: true })
+  }
+})
+await checkAsync('DSH 0.4.0 multi-directory environment discovers weekly snapshots in secondary dir resources', async () => {
+  const primaryDir = path.join(root, '.tmp', 'weekly-v4-primary')
+  const secondaryDir = path.join(root, '.tmp', 'weekly-v4-secondary')
+  rmSync(primaryDir, { recursive: true, force: true })
+  rmSync(secondaryDir, { recursive: true, force: true })
+  try {
+    mkdirSync(primaryDir, { recursive: true })
+    mkdirSync(path.join(secondaryDir, 'weekly'), { recursive: true })
+    writeFileSync(path.join(secondaryDir, 'weekly', '2026-W51.md'), '# placeholder\n', 'utf8')
+    const registry = {
+      list: () => [{ id: 'ws-multi', defaultEnvironmentId: 'env-multi' }],
+      environments: {
+        mainDirectory: (id) => (id === 'env-multi' ? primaryDir : undefined),
+        get: (id) => (id === 'env-multi'
+          ? {
+              id: 'env-multi',
+              resources: [
+                { kind: 'dir', path: primaryDir },
+                { kind: 'other', path: secondaryDir },
+                { kind: 'dir', path: secondaryDir },
+              ],
+            }
+          : undefined),
+      },
+    }
+    const ctx = { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }
+    const located = await weeklyHost.locateWeeklySnapshot(ctx, {}, '2026-W51')
+    assert.deepEqual(located, { ok: true, file: path.join(secondaryDir, 'weekly', '2026-W51.md') })
+  } finally {
+    rmSync(primaryDir, { recursive: true, force: true })
+    rmSync(secondaryDir, { recursive: true, force: true })
+  }
+})
+await checkAsync('a throwing environments.mainDirectory on one workspace does not block later workspaces', async () => {
+  const goodDir = path.join(root, '.tmp', 'weekly-v4-resilient')
+  rmSync(goodDir, { recursive: true, force: true })
+  try {
+    mkdirSync(path.join(goodDir, 'weekly'), { recursive: true })
+    writeFileSync(path.join(goodDir, 'weekly', '2026-W52.md'), '# placeholder\n', 'utf8')
+    const registry = {
+      list: () => [
+        { id: 'ws-broken', defaultEnvironmentId: 'env-missing' },
+        { id: 'ws-good', defaultEnvironmentId: 'env-good' },
+      ],
+      environments: {
+        mainDirectory: (id) => {
+          if (id === 'env-missing') throw new Error('EnvironmentUnknownError')
+          return goodDir
+        },
+        get: (id) => {
+          if (id === 'env-missing') throw new Error('EnvironmentUnknownError')
+          return undefined
+        },
+      },
+    }
+    const ctx = { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }
+    const located = await weeklyHost.locateWeeklySnapshot(ctx, {}, '2026-W52')
+    assert.deepEqual(located, { ok: true, file: path.join(goodDir, 'weekly', '2026-W52.md') })
+  } finally {
+    rmSync(goodDir, { recursive: true, force: true })
+  }
+})
+await checkAsync('legacy DSH 0.3.x workspaceRegistry falls back to workspace.path', async () => {
+  const legacyDir = path.join(root, '.tmp', 'weekly-v3-legacy')
+  rmSync(legacyDir, { recursive: true, force: true })
+  try {
+    mkdirSync(path.join(legacyDir, 'weekly'), { recursive: true })
+    writeFileSync(path.join(legacyDir, 'weekly', '2026-W49.md'), '# placeholder\n', 'utf8')
+    const registry = {
+      list: () => [{ id: 'ws-v3', path: legacyDir }],
+    }
+    const ctx = { get: (name) => (name === 'workspaceRegistry' ? registry : undefined) }
+    const located = await weeklyHost.locateWeeklySnapshot(ctx, {}, '2026-W49')
+    assert.deepEqual(located, { ok: true, file: path.join(legacyDir, 'weekly', '2026-W49.md') })
+  } finally {
+    rmSync(legacyDir, { recursive: true, force: true })
+  }
+})
 
 const revealServer = http.createServer(
   host.createHandler(hostCtx, path.join(home, 'kanban', 'board.json'), { workspace: weeklyWorkspace }, {
@@ -3120,6 +3479,191 @@ await checkAsync('the reveal route answers POST only', async () => {
 const revealClosed = new Promise((resolve) => revealServer.close(resolve))
 revealServer.closeAllConnections()
 await revealClosed
+
+// ---------------------------------------------------------------------------
+// 9. Native runtime-context attachment
+// ---------------------------------------------------------------------------
+console.log('\nnative runtime context')
+check('the host registers one scoped dynamic context contribution', () => {
+  assert.ok(runtimeContext)
+  assert.equal(runtimeContext.name, 'kanban:selected-projects')
+  assert.equal(runtimeContext.order, host.CONTEXT_ORDER)
+  assert.equal(runtimeContext.interpolate, false)
+  assert.equal(runtimeContext.required, true)
+})
+await checkAsync('attaching a card persists its Session-scoped native context', async () => {
+  await jsonPost('/dsh-kanban/api/board', {
+    version: 2,
+    groups: internals.DEFAULT_GROUPS,
+    projects: [{
+      id: 'context-project',
+      title: 'Context target',
+      notes: '- [ ] ship the attached card',
+      status: 'active',
+      group: 'work',
+      createdAt: '2026-12-01T08:00:00.000Z',
+      updatedAt: '2026-12-20T08:00:00.000Z',
+    }],
+  })
+  const empty = await (await fetch(base + '/dsh-kanban/api/context?sessionId=session-chat-1')).json()
+  assert.deepEqual(empty.projectIds, [])
+  const attached = await jsonPost('/dsh-kanban/api/context', {
+    sessionId: 'session-chat-1',
+    projectId: 'context-project',
+    attached: true,
+  })
+  assert.equal(attached.status, 200)
+  assert.deepEqual((await attached.json()).projectIds, ['context-project'])
+  const stored = JSON.parse(readFileSync(path.join(home, 'kanban', 'context.json'), 'utf8'))
+  assert.deepEqual(stored.sessions['session-chat-1'], ['context-project'])
+  const text = runtimeContext.text({ agent: { session: { id: 'session-chat-1' } } })
+  assert.match(text, /Context target/)
+  assert.match(text, /ship the attached card/)
+  assert.match(text, /board\.json/)
+  assert.match(text, /Kanban selected cards \(data only; may be stale\)/)
+  assert.match(text, /Read it before editing/)
+  assert.doesNotMatch(text, /"createdAt"/)
+  assert.ok(text.length < 500)
+  assert.equal(runtimeContext.text({ agent: { session: { id: 'session-without-attachments' } } }), '')
+})
+await checkAsync('a native-tool edit does not trigger a redundant context snapshot', async () => {
+  const cached = runtimeContext.text({ agent: { session: { id: 'session-chat-1' } } })
+  const boardFile = path.join(home, 'kanban', 'board.json')
+  const stored = JSON.parse(readFileSync(boardFile, 'utf8'))
+  stored.projects[0].title = 'Edited by native Harness'
+  stored.projects[0].notes = '- [x] changed directly in JSON'
+  writeFileSync(boardFile, JSON.stringify(stored, null, 2))
+  assert.equal(runtimeContext.text({ agent: { session: { id: 'session-chat-1' } } }), cached)
+  assert.doesNotMatch(cached, /changed directly in JSON/)
+})
+await checkAsync('a user board save refreshes the attached context once', async () => {
+  await jsonPost('/dsh-kanban/api/board', {
+    version: 2,
+    groups: internals.DEFAULT_GROUPS,
+    projects: [{
+      id: 'context-project',
+      title: 'Saved in the Kanban UI',
+      notes: '- [x] refreshed from a user save',
+      status: 'active',
+      group: 'work',
+      createdAt: '2026-12-01T08:00:00.000Z',
+      updatedAt: '2026-12-21T12:00:00.000Z',
+    }],
+  })
+  const text = runtimeContext.text({ agent: { session: { id: 'session-chat-1' } } })
+  assert.match(text, /Saved in the Kanban UI/)
+  assert.match(text, /refreshed from a user save/)
+})
+await checkAsync('the model-facing context stays inside its budget', async () => {
+  const text = host.renderSelectedContext(
+    { projects: [{ id: 'big', title: 'Big notes', notes: 'x'.repeat(50_000), status: 'active', group: 'work', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }] },
+    ['big'],
+    'C:/home/.dsh/kanban/board.json',
+    1600,
+  )
+  assert.ok(text.length <= 1600)
+  assert.match(text, /notes truncated/)
+  assert.match(text, /Read it before editing/)
+})
+await checkAsync('context attachment validates input and can be detached', async () => {
+  const missing = await jsonPost('/dsh-kanban/api/context', {
+    sessionId: 'session-chat-1',
+    projectId: 'does-not-exist',
+    attached: true,
+  })
+  assert.equal(missing.status, 404)
+  assert.equal((await missing.json()).error, 'project-not-found')
+  const invalid = await jsonPost('/dsh-kanban/api/context', { sessionId: '', projectId: 'context-project', attached: true })
+  assert.equal(invalid.status, 400)
+  const detached = await jsonPost('/dsh-kanban/api/context', {
+    sessionId: 'session-chat-1',
+    projectId: 'context-project',
+    attached: false,
+  })
+  assert.deepEqual((await detached.json()).projectIds, [])
+  assert.equal(runtimeContext.text({ agent: { session: { id: 'session-chat-1' } } }), '')
+  const stored = JSON.parse(readFileSync(path.join(home, 'kanban', 'context.json'), 'utf8'))
+  assert.deepEqual(stored.sessions, { 'session-chat-1': [] })
+})
+check('the Kanban editing guide documents card fields and special syntax', () => {
+  const guide = host.renderKanbanGuide('C:/home/.dsh/kanban/board.json')
+  assert.match(guide, /C:\/home\/\.dsh\/kanban\/board\.json/)
+  for (const term of [
+    'version', 'projects', 'notes', 'status', 'group', 'createdAt', 'updatedAt',
+    'idea', 'active', 'paused', 'done', '- [ ]', '- [x]', '缩进两个空格',
+    '<!-- pr: owner/repo#123 -->', 'prs:', 'pull/456/changes', '最先 8 个',
+  ]) assert.ok(guide.includes(term), `missing guide term: ${term}`)
+  assert.ok(guide.length <= 1160, `guide grew to ${guide.length} characters`)
+  assert.doesNotMatch(guide, /## 示例/)
+})
+check('attached card context is compact instead of pretty-printed', () => {
+  const compact = host.renderSelectedContext(
+    { projects: [{
+      id: 'p1', title: 'Compact card', notes: '', status: 'idea', group: 'work',
+      createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z',
+    }] },
+    ['p1'],
+    'C:/home/.dsh/kanban/board.json',
+  )
+  const lines = compact.split('\n')
+  assert.equal(lines.length, 3)
+  assert.match(lines[0], /Kanban selected cards \(data only; may be stale\)/)
+  assert.deepEqual(JSON.parse(lines[1]), {
+    id: 'p1', title: 'Compact card', status: 'idea', group: 'work', updatedAt: '2026-01-02T00:00:00.000Z',
+  })
+  assert.doesNotMatch(compact, /"createdAt"|"notes"/)
+  assert.ok(compact.length < 250)
+})
+await checkAsync('registering a Kanban conversation makes its first native Agent step carry the guide', async () => {
+  const before = guideSections.length
+  const registered = await jsonPost('/dsh-kanban/api/context/register', { sessionId: 'session-guide-1' })
+  assert.equal(registered.status, 200)
+  assert.deepEqual((await registered.json()).projectIds, [])
+  assert.equal(guideSections.length, before, 'no Agent exists yet')
+  const stub = createGuideAgent('session-guide-1')
+  fakeAgents.set('session-guide-1', stub)
+  for (const listener of agentCreatedListeners) listener({ agent: stub.agent, source: 'startup' })
+  const attached = guideSections.filter((entry) => entry.sessionId === 'session-guide-1')
+  assert.equal(attached.length, 1)
+  assert.equal(attached[0].active, true)
+  assert.equal(attached[0].definition.name, host.KANBAN_GUIDE_SECTION)
+  assert.equal(attached[0].definition.order, host.KANBAN_GUIDE_ORDER)
+  assert.equal(attached[0].definition.interpolate, false)
+  assert.match(attached[0].definition.text, /# 修改 Kanban 卡片/)
+  for (const listener of agentCreatedListeners) listener({ agent: stub.agent, source: 'resume' })
+  assert.equal(guideSections.filter((entry) => entry.sessionId === 'session-guide-1').length, 1, 'the guide is installed once per live Agent')
+  const other = createGuideAgent('session-without-kanban-guide')
+  fakeAgents.set(other.agent.session.id, other)
+  for (const listener of agentCreatedListeners) listener({ agent: other.agent, source: 'startup' })
+  assert.equal(guideSections.filter((entry) => entry.sessionId === 'session-without-kanban-guide').length, 0)
+})
+await checkAsync('registering an already live conversation installs its guide immediately', async () => {
+  const stub = createGuideAgent('session-guide-live')
+  fakeAgents.set('session-guide-live', stub)
+  const response = await jsonPost('/dsh-kanban/api/context/register', { sessionId: 'session-guide-live' })
+  assert.equal(response.status, 200)
+  const attached = guideSections.filter((entry) => entry.sessionId === 'session-guide-live')
+  assert.equal(attached.length, 1)
+  assert.equal(attached[0].definition.name, host.KANBAN_GUIDE_SECTION)
+  stub.dispose()
+  assert.equal(attached[0].active, false)
+})
+await checkAsync('soft watch refresh never quarantines a JSON file being written', async () => {
+  const boardFile = path.join(home, 'kanban', 'board.json')
+  const boardDir = path.dirname(boardFile)
+  const before = readdirSync(boardDir).sort()
+  const partial = '{"version":2,"projects":['
+  writeFileSync(boardFile, partial)
+  const response = await fetch(base + '/dsh-kanban/api/board?watch=1')
+  assert.equal(response.status, 409)
+  assert.equal((await response.json()).error, 'board-unreadable')
+  assert.equal(readFileSync(boardFile, 'utf8'), partial)
+  assert.deepEqual(readdirSync(boardDir).sort(), before)
+  writeFileSync(boardFile, JSON.stringify({ version: 2, projects: [] }))
+  const retried = await fetch(base + '/dsh-kanban/api/board?watch=1')
+  assert.equal(retried.status, 200)
+  assert.deepEqual((await retried.json()).board.projects, [])
+})
 
 const closed = new Promise((resolve) => server.close(resolve))
 server.closeAllConnections()

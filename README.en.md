@@ -54,12 +54,28 @@ persisted on the next host restart.
 
 1. A **Kanban** entry appears in the left sidebar.
 2. Open it, click **New project**, write markdown, save.
-3. Header has **Groups** (rename/add/remove groups) and status filters.
+3. Header has **Groups** (rename/add/remove groups) and status filters. **All** hides
+   completed projects by default; the adjacent eye toggle includes them, while the
+   **Done** filter always shows them on their own.
 4. The board is saved to `$DSH_HOME/kanban/board.json` (`~/.dsh/kanban/board.json` by
    default). Back up that file before upgrading if the board matters.
 5. Finished projects that sit in **done** for 48 hours (two days) without an
    edit move to a weekly markdown record under `$DSH_HOME/kanban/archive/` (see
    below).
+
+## Native chat and card context
+
+The **Chat** button in the board header opens the native DSH Conversation in a pane on the right. Messages, the composer, model and tool controls, approvals, and context-injection rows all come from DSH; this plugin does not implement a chat UI or intercept model requests. Conversations in this pane are **temporary**: the first open creates one dedicated Session in the most recently used DSH Workspace; the header marks it **Temp**. The **Temp chat** button first archives the current Session through DSH's native Workspace archive API (stopping any running work), then creates a new ordinary Session in the current Workspace using DSH's `standard` mode explicitly instead of reusing the current Session or a previously selected PTC/Creator mode. Clicking the pane's close button or the active **Chat** header button also archives the current temporary Session and clears the current pointer, so the next open starts a new temporary Session; the pane always tracks only one current Session.
+
+Here, **temporary** means **native DSH archive**: the Session is hidden from the default history list, not deleted, and remains restorable by unarchiving it in DSH's archive / all-sessions view. An unarchived old Session returns to the native DSH Session list and does not automatically become the pane's current Session again. Archiving runs on normal close, when replacing a temporary chat, and on retry after an archive failure; if the process is killed, a Session whose archive did not run may remain in history. If the client has updated before its Host has loaded the matching context API, the board still shows the notice to fully restart DSH.
+
+Opening that dedicated conversation registers it with the host as a Kanban conversation. Whenever its native Agent is created or resumed, the plugin attaches a native system-prompt section to that Agent's own `agent.ctx`; it takes effect on the first model step and never appears in other DSH Sessions. The guide explains the `board.json` fields and constraints, how to edit cards directly with native file tools, two-space-indented Markdown task lists, and the `notes` PR syntax: `<!-- pr: owner/repo#123 -->`, `prs:`, GitHub URL forms, and the display limit of eight PRs per card. This is one stable section from one source, so resuming the conversation does not accumulate duplicate copies; it stays compact (about 1.1k characters) and avoids repeating native tool instructions.
+
+Hover a project card and click the **chat bubble with a plus** in its top-right actions to add that card to the native runtime context of the open conversation; click it again to remove it. Neither action sends a message. Before the next model step DSH's `systemPrompt.context` admits the change: an unchanged snapshot is not repeated, and a changed one appends a replacement snapshot, shown by native Chat as a context-injection row. The context is compact JSON with one card per line from `board.json` (`id/title/status/group/updatedAt/notes`); it omits `createdAt`, empty notes, and pretty-print whitespace, and truncates long notes with a pointer to read the board file directly. To save tokens, the snapshot refreshes only after the **user attaches/detaches a card or saves from the Kanban UI**. A native Agent editing the JSON with its tools does not trigger another runtime snapshot, avoiding a duplicate injection of the edit it just performed. The snapshot is labelled as possibly stale and the editing guide requires reading the latest `board.json` before changing it.
+
+There is no custom board-editing tool, diff confirmation dialog, or Action Card. Ask DSH to change a project in the native conversation; whether native tools may write the file is governed by the permissions and sandbox of that DSH Session. The context names the Kanban JSON file and asks the model to edit it directly using only its native tools. While the pane is open and no card is being edited, the board checks the host save marker about every 1.5 seconds, so valid native-tool edits to `board.json` appear in the open page. If polling catches a file mid-write, it waits for the next pass and never quarantines it as corrupt. **Native tools and the board editor are independent writers; avoid manually saving the same card from the editor at the same moment a model is changing it.**
+
+Registered Kanban conversations and their attachment sets live in `$DSH_HOME/kanban/context.json`, keyed by native Session ID; they are not stored in `board.json`. Reloading the page only hot-reloads the client; after upgrading, **fully quit and reopen DeepSeek Harness** so the new host context provider, editing guide, context cache, and `/dsh-kanban/api/context` routes load. The board shows a restart notice when the client has updated ahead of its Host.
 
 ## Editing tasks
 
